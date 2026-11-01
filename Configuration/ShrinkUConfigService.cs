@@ -15,9 +15,14 @@ public sealed class ShrinkUConfigService
     private readonly ILogger _logger;
     private ShrinkUConfig _current = new();
     private FileSystemWatcher? _watcher;
-    private volatile bool _suppressWatch;
-    private DateTime _lastExternalReloadUtc = DateTime.MinValue;
-    private DateTime _lastWriteUtc = DateTime.MinValue;
+    // watcher dedupe is static on purpose: hosted inside Sphene AND as a
+    // standalone plugin more than one service instance can watch the same
+    // file — per-instance debounce would still emit one log line each.
+    // The early-return races harmlessly on the timestamp, the lock still
+    // serializes the state swap per instance.
+    private static DateTime _lastExternalReloadUtc = DateTime.MinValue;
+    private readonly object _jsonLock = new();
+    private static string? _lastJson;
 
     public event Action? OnExcludedTagsUpdated;
     public event Action? OnExcludedModsUpdated;
@@ -73,16 +78,14 @@ public sealed class ShrinkUConfigService
                 var path = Path.Combine(cfgRoot, "ShrinkU.json");
                 try
                 {
-                    _suppressWatch = true;
                     var opts = new JsonSerializerOptions { WriteIndented = true };
                     var json = JsonSerializer.Serialize(_current, opts);
                     File.WriteAllText(path, json);
-                    _lastWriteUtc = DateTime.UtcNow;
+                    lock (_jsonLock) { _lastJson = json; }
                     _logger.LogDebug("Saved ShrinkU configuration to file: {path}", path);
                     try { OnExcludedModsUpdated?.Invoke(); } catch { }
                 }
                 catch { }
-                finally { _suppressWatch = false; }
             }
             else
             {
@@ -127,6 +130,7 @@ public sealed class ShrinkUConfigService
                     {
                         _current = cfgFile;
                         loadedFromFile = true;
+                        lock (_jsonLock) { _lastJson = json; }
                         _logger.LogDebug("Loaded ShrinkU configuration from file: {path}", path);
                     }
                 }
@@ -142,6 +146,7 @@ public sealed class ShrinkUConfigService
                         var opts = new JsonSerializerOptions { WriteIndented = true };
                         var json = JsonSerializer.Serialize(_current, opts);
                         File.WriteAllText(path, json);
+                        lock (_jsonLock) { _lastJson = json; }
                         _logger.LogDebug("Initialized ShrinkU configuration file: {path}", path);
                     }
                 }
@@ -203,26 +208,39 @@ public sealed class ShrinkUConfigService
 
     private void HandleExternalConfigChange(string path)
     {
-        if (_suppressWatch) return;
-        var now = DateTime.UtcNow;
-        if ((now - _lastWriteUtc) < TimeSpan.FromMilliseconds(800)) return;
-        if ((now - _lastExternalReloadUtc) < TimeSpan.FromMilliseconds(200)) return;
-        _lastExternalReloadUtc = now;
         try
         {
+            var now = DateTime.UtcNow;
+            // debounce before touching the file — the watcher raises a burst
+            // of events (LastWrite/Size/FileName) per single save
+            if ((now - _lastExternalReloadUtc) < TimeSpan.FromMilliseconds(200))
+                return;
             var json = File.ReadAllText(path);
-            var cfgFile = JsonSerializer.Deserialize<ShrinkUConfig>(json);
-            if (cfgFile == null) return;
-            var prevTags = _current.ExcludedModTags ?? new List<string>();
-            var prevMods = _current.ExcludedMods ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            _current = cfgFile;
-            var newTags = _current.ExcludedModTags ?? new List<string>();
-            var newMods = _current.ExcludedMods ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            bool tagsChanged = !prevTags.SequenceEqual(newTags, StringComparer.OrdinalIgnoreCase);
-            bool modsChanged = !prevMods.SetEquals(newMods);
-            if (modsChanged) { try { OnExcludedModsUpdated?.Invoke(); } catch { } }
-            if (tagsChanged) { try { OnExcludedTagsUpdated?.Invoke(); } catch { } }
-            _logger.LogDebug("ShrinkU configuration reloaded due to external change");
+            lock (_jsonLock)
+            {
+                // identical content means this event either replays our own
+                // write or is a duplicate of an already-handled change —
+                // the serialized check makes it safe under concurrent events
+                if (string.Equals(json, _lastJson, StringComparison.Ordinal))
+                    return;
+                now = DateTime.UtcNow;
+                if ((now - _lastExternalReloadUtc) < TimeSpan.FromMilliseconds(200))
+                    return;
+                _lastExternalReloadUtc = now;
+                var cfgFile = JsonSerializer.Deserialize<ShrinkUConfig>(json);
+                if (cfgFile == null) return;
+                var prevTags = _current.ExcludedModTags ?? new List<string>();
+                var prevMods = _current.ExcludedMods ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                _current = cfgFile;
+                _lastJson = json;
+                var newTags = _current.ExcludedModTags ?? new List<string>();
+                var newMods = _current.ExcludedMods ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                bool tagsChanged = !prevTags.SequenceEqual(newTags, StringComparer.OrdinalIgnoreCase);
+                bool modsChanged = !prevMods.SetEquals(newMods);
+                if (modsChanged) { try { OnExcludedModsUpdated?.Invoke(); } catch { } }
+                if (tagsChanged) { try { OnExcludedTagsUpdated?.Invoke(); } catch { } }
+                _logger.LogDebug("ShrinkU configuration reloaded due to external change");
+            }
         }
         catch { }
     }
