@@ -92,7 +92,7 @@ public sealed class StartupProgressUI : Window
         var status = done ? "done" : (active ? "running" : "pending");
         ImGui.TextColored(ShrinkUColors.Accent, title);
         ImGui.SameLine();
-        ImGui.Text($"– {status}");
+        ImGui.Text($"- {status}");
         if (total > 0)
         {
             var pct = Math.Min(1f, Math.Max(0f, (float)doneCount / Math.Max(1, total)));

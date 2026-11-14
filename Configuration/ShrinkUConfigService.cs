@@ -17,7 +17,7 @@ public sealed class ShrinkUConfigService
     private FileSystemWatcher? _watcher;
     // watcher dedupe is static on purpose: hosted inside Sphene AND as a
     // standalone plugin more than one service instance can watch the same
-    // file — per-instance debounce would still emit one log line each.
+    // file - per-instance debounce would still emit one log line each.
     // The early-return races harmlessly on the timestamp, the lock still
     // serializes the state swap per instance.
     private static DateTime _lastExternalReloadUtc = DateTime.MinValue;
@@ -211,7 +211,7 @@ public sealed class ShrinkUConfigService
         try
         {
             var now = DateTime.UtcNow;
-            // debounce before touching the file — the watcher raises a burst
+            // debounce before touching the file - the watcher raises a burst
             // of events (LastWrite/Size/FileName) per single save
             if ((now - _lastExternalReloadUtc) < TimeSpan.FromMilliseconds(200))
                 return;
@@ -219,7 +219,7 @@ public sealed class ShrinkUConfigService
             lock (_jsonLock)
             {
                 // identical content means this event either replays our own
-                // write or is a duplicate of an already-handled change —
+                // write or is a duplicate of an already-handled change -
                 // the serialized check makes it safe under concurrent events
                 if (string.Equals(json, _lastJson, StringComparison.Ordinal))
                     return;
