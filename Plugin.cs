@@ -313,6 +313,7 @@ public sealed class Plugin : IDalamudPlugin
         try { _shrinkuIpc.Dispose(); } catch (Exception ex) { _logger.LogInformation(ex, "Failed to dispose ShrinkU IPC"); }
         try { _penumbraIpc.Dispose(); } catch (Exception ex) { _logger.LogInformation(ex, "Failed to dispose Penumbra IPC"); }
         try { _commandManager.RemoveHandler("/shrinku"); } catch (Exception ex) { _logger.LogInformation(ex, "Failed to remove /shrinku command handler"); }
+        try { _configService.Dispose(); } catch (Exception ex) { _logger.LogInformation(ex, "Failed to dispose ShrinkU configuration service"); }
         
         _logger.LogInformation("ShrinkU plugin disposed successfully");
     }

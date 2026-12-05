@@ -9,12 +9,15 @@ using System.Text.Json;
 
 namespace ShrinkU.Configuration;
 
-public sealed class ShrinkUConfigService
+public sealed class ShrinkUConfigService : IDisposable
 {
     private readonly IDalamudPluginInterface _pi;
     private readonly ILogger _logger;
     private ShrinkUConfig _current = new();
     private FileSystemWatcher? _watcher;
+    private FileSystemEventHandler? _watcherFileHandler;
+    private RenamedEventHandler? _watcherRenamedHandler;
+    private int _disposed;
     // watcher dedupe is static on purpose: hosted inside Sphene AND as a
     // standalone plugin more than one service instance can watch the same
     // file - per-instance debounce would still emit one log line each.
@@ -55,8 +58,46 @@ public sealed class ShrinkUConfigService
         return fallback;
     }
 
+    public void Dispose()
+    {
+        if (System.Threading.Interlocked.Exchange(ref _disposed, 1) != 0) return;
+
+        try
+        {
+            var watcher = _watcher;
+            _watcher = null;
+            if (watcher != null)
+            {
+                watcher.EnableRaisingEvents = false;
+                if (_watcherFileHandler != null)
+                {
+                    watcher.Changed -= _watcherFileHandler;
+                    watcher.Created -= _watcherFileHandler;
+                }
+                if (_watcherRenamedHandler != null)
+                {
+                    watcher.Renamed -= _watcherRenamedHandler;
+                }
+                watcher.Dispose();
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to dispose ShrinkU configuration watcher");
+        }
+        finally
+        {
+            _watcherFileHandler = null;
+            _watcherRenamedHandler = null;
+            OnExcludedTagsUpdated = null;
+            OnExcludedModsUpdated = null;
+        }
+    }
+
     public void Save()
     {
+        if (System.Threading.Volatile.Read(ref _disposed) != 0) return;
+
         try
         {
             // Ensure ExcludedModTags are normalized and distinct before persisting
@@ -197,17 +238,19 @@ public sealed class ShrinkUConfigService
                 NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
                 EnableRaisingEvents = true,
             };
-            FileSystemEventHandler handler = (s, e) => { HandleExternalConfigChange(path); };
-            RenamedEventHandler renamed = (s, e) => { HandleExternalConfigChange(path); };
-            _watcher.Changed += handler;
-            _watcher.Created += handler;
-            _watcher.Renamed += renamed;
+            _watcherFileHandler = (s, e) => { HandleExternalConfigChange(path); };
+            _watcherRenamedHandler = (s, e) => { HandleExternalConfigChange(path); };
+            _watcher.Changed += _watcherFileHandler;
+            _watcher.Created += _watcherFileHandler;
+            _watcher.Renamed += _watcherRenamedHandler;
         }
         catch { }
     }
 
     private void HandleExternalConfigChange(string path)
     {
+        if (System.Threading.Volatile.Read(ref _disposed) != 0) return;
+
         try
         {
             var now = DateTime.UtcNow;
