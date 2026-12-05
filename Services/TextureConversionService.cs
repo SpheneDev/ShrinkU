@@ -1073,7 +1073,10 @@ public TextureConversionService(ILogger logger, PenumbraIpc penumbraIpc, Texture
             {
                 _lastPathSyncUtc = DateTime.UtcNow;
                 Interlocked.Increment(ref _pathSyncSkippedCount);
-                try { _logger.LogDebug("Path/category sync skipped: reason={reason} unchanged", syncReason); } catch { }
+                if (!periodic && !syncReason.StartsWith("periodic-", StringComparison.OrdinalIgnoreCase))
+                {
+                    try { _logger.LogDebug("Path/category sync skipped: reason={reason} unchanged", syncReason); } catch { }
+                }
                 return;
             }
             await UpdateAllModPathsAsync(paths, names).ConfigureAwait(false);
