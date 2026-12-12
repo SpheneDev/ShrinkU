@@ -10,6 +10,7 @@ using ShrinkU.Helpers;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Text.Json;
+using System.Reflection;
 
 namespace ShrinkU.Services;
 
@@ -1807,6 +1808,13 @@ public sealed class PenumbraIpc : IDisposable
                     result.Add(full);
                 }
             }
+        }
+        catch (Exception ex) when (ex is TargetInvocationException or InvalidOperationException)
+        {
+            // Penumbra's IPC provider is registered but still initializing -
+            // the next prefetch pass retries; a stack adds nothing here
+            _logger.LogDebug("Penumbra player-resource IPC not ready yet ({msg})",
+                ex.InnerException?.Message ?? ex.Message);
         }
         catch (Exception ex)
         {
