@@ -1,4 +1,6 @@
+using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Plugin;
+using Dalamud.Plugin.Services;
 using Microsoft.Extensions.Logging;
 using Penumbra.Api.Enums;
 using Penumbra.Api.IpcSubscribers;
@@ -18,6 +20,11 @@ public sealed class PenumbraIpc : IDisposable
 {
     private readonly IDalamudPluginInterface _pi;
     private readonly ILogger _logger;
+    private readonly object _gameInteropLock = new();
+    private IFramework? _framework;
+    private IClientState? _clientState;
+    private IObjectTable? _objectTable;
+    private ICondition? _condition;
 
     private static readonly HashSet<string> NonModRootFolderNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -88,6 +95,7 @@ public sealed class PenumbraIpc : IDisposable
     private readonly Dictionary<string, string> _modMetadataSourceLast = new(StringComparer.OrdinalIgnoreCase);
     private int _modMetadataAdapterMissingLogged = 0;
     private volatile bool _modMetadataAdapterUnavailable = false;
+    private bool? _lastResourceScanReady;
 
     public PenumbraIpc(IDalamudPluginInterface pi, ILogger logger)
     {
@@ -262,6 +270,31 @@ public sealed class PenumbraIpc : IDisposable
         }
     }
 
+    public void ConfigureGameInterop(IFramework framework, IClientState clientState, IObjectTable objectTable, ICondition condition)
+    {
+        lock (_gameInteropLock)
+        {
+            if (ReferenceEquals(_framework, framework)
+                && ReferenceEquals(_clientState, clientState)
+                && ReferenceEquals(_objectTable, objectTable)
+                && ReferenceEquals(_condition, condition))
+                return;
+
+            if (_framework != null)
+            {
+                try { _framework.Update -= OnFrameworkUpdate; } catch { }
+            }
+
+            _framework = framework;
+            _clientState = clientState;
+            _objectTable = objectTable;
+            _condition = condition;
+            _lastResourceScanReady = null;
+            _framework.Update += OnFrameworkUpdate;
+            _logger.LogDebug("ShrinkU game interop configured for resource scan gating");
+        }
+    }
+
     private void OnPostEnabledDrawInternal(string modDirectory)
     {
         try
@@ -276,6 +309,16 @@ public sealed class PenumbraIpc : IDisposable
 
     public void Dispose()
     {
+        IFramework? framework;
+        lock (_gameInteropLock)
+        {
+            framework = _framework;
+            _framework = null;
+            _clientState = null;
+            _objectTable = null;
+            _condition = null;
+        }
+        try { framework?.Update -= OnFrameworkUpdate; } catch { }
         try { _subModAdded?.Dispose(); } catch { }
         try { _subModDeleted?.Dispose(); } catch { }
         try { _subModMoved?.Dispose(); } catch { }
@@ -296,6 +339,13 @@ public sealed class PenumbraIpc : IDisposable
     public bool APIAvailable { get; private set; }
     public string? ModDirectory { get; private set; }
 
+    public enum UsedTextureScanStatus
+    {
+        Completed,
+        GameNotReady,
+        FailedOrUnavailable,
+    }
+
     // Event surface for consumers
     public event Action? ModsChanged;
     public event Action<string, string>? ModPathChanged;
@@ -306,7 +356,44 @@ public sealed class PenumbraIpc : IDisposable
     public event Action<ModSettingChange, Guid, string, bool>? ModSettingChanged;
     public event Action<IntPtr, int>? RawGameObjectRedrawn; // low-level event for consumers needing object info
     public event Action? PlayerResourcesChanged; // high-level signal for UI to refresh used-only set
+    public event Action? ResourceScanBecameReady;
     public event Action<string>? PostEnabledDraw;
+
+    private bool IsResourceScanReadyUnsafe()
+    {
+        try
+        {
+            if (_clientState == null || _condition == null || _objectTable == null)
+                return false;
+            if (!_clientState.IsLoggedIn)
+                return false;
+            if (_condition[ConditionFlag.BetweenAreas] || _condition[ConditionFlag.BetweenAreas51])
+                return false;
+            return _objectTable.LocalPlayer != null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void OnFrameworkUpdate(IFramework framework)
+    {
+        var ready = IsResourceScanReadyUnsafe();
+        var wasReady = _lastResourceScanReady;
+        _lastResourceScanReady = ready;
+        if (!ready || wasReady == true)
+            return;
+
+        try { ResourceScanBecameReady?.Invoke(); }
+        catch (Exception ex) { _logger.LogDebug(ex, "Resource scan readiness handler failed"); }
+    }
+
+    private async Task<T> RunOnFrameworkThread<T>(Func<T> action)
+    {
+        var framework = _framework ?? throw new InvalidOperationException("ShrinkU game interop is not configured");
+        return await framework.RunOnFrameworkThread(action).ConfigureAwait(false);
+    }
 
     private bool CheckApi()
     {
@@ -1764,16 +1851,34 @@ public sealed class PenumbraIpc : IDisposable
 
     public async Task<HashSet<string>> GetCurrentlyUsedTextureModPathsAsync()
     {
+        var scan = await GetCurrentlyUsedTextureModPathsDetailedAsync().ConfigureAwait(false);
+        return scan.TexturePaths;
+    }
+
+    public async Task<(UsedTextureScanStatus Status, HashSet<string> TexturePaths)> GetCurrentlyUsedTextureModPathsDetailedAsync()
+    {
         var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (!APIAvailable || string.IsNullOrWhiteSpace(ModDirectory) || !Directory.Exists(ModDirectory))
-            return result;
+            return (UsedTextureScanStatus.FailedOrUnavailable, result);
 
         try
         {
             var root = Path.GetFullPath(ModDirectory!);
-            var playerResources = _penumbraGetPlayerResourcePaths.Invoke();
+            var scanWasReady = false;
+            var playerResources = await RunOnFrameworkThread(() =>
+            {
+                if (!IsResourceScanReadyUnsafe())
+                    return null;
+                scanWasReady = true;
+                return _penumbraGetPlayerResourcePaths.Invoke();
+            }).ConfigureAwait(false);
+            if (!scanWasReady)
+            {
+                _logger.LogDebug("Skipping currently used texture scan: character is not ready or a loading screen is active");
+                return (UsedTextureScanStatus.GameNotReady, result);
+            }
             if (playerResources == null || playerResources.Count == 0)
-                return result;
+                return (UsedTextureScanStatus.FailedOrUnavailable, result);
 
             var gamePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var kv in playerResources)
@@ -1794,7 +1899,7 @@ public sealed class PenumbraIpc : IDisposable
             }
 
             if (gamePaths.Count == 0)
-                return result;
+                return (UsedTextureScanStatus.FailedOrUnavailable, result);
 
             var tuple = await _penumbraResolvePlayerPaths.Invoke(gamePaths.ToArray(), Array.Empty<string>()).ConfigureAwait(false);
             var resolved = tuple.Item1;
@@ -1808,6 +1913,9 @@ public sealed class PenumbraIpc : IDisposable
                     result.Add(full);
                 }
             }
+
+            _logger.LogDebug("Currently used texture scan completed: paths={count}", result.Count);
+            return (UsedTextureScanStatus.Completed, result);
         }
         catch (Exception ex) when (ex is TargetInvocationException or InvalidOperationException)
         {
@@ -1821,6 +1929,6 @@ public sealed class PenumbraIpc : IDisposable
             _logger.LogDebug(ex, "Failed to get currently used texture paths from Penumbra");
         }
 
-        return result;
+        return (UsedTextureScanStatus.FailedOrUnavailable, result);
     }
 }

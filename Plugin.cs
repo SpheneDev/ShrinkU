@@ -42,7 +42,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly PenumbraExtensionService _penumbraExtension;
     private System.Threading.CancellationTokenSource? _initRefreshCts;
 
-    public Plugin(IDalamudPluginInterface pluginInterface, IFramework framework, ICommandManager commandManager, IPluginLog pluginLog)
+    public Plugin(IDalamudPluginInterface pluginInterface, IFramework framework, IClientState clientState, IObjectTable objectTable, ICondition condition, ICommandManager commandManager, IPluginLog pluginLog)
     {
         _pluginInterface = pluginInterface ?? throw new ArgumentNullException(nameof(pluginInterface));
         _logger = new PluginLogger(pluginLog);
@@ -51,6 +51,7 @@ public sealed class Plugin : IDalamudPlugin
         // Initialize configuration and services
         _configService = new ShrinkUConfigService(pluginInterface, _logger);
         _penumbraIpc = new PenumbraIpc(pluginInterface, _logger);
+        _penumbraIpc.ConfigureGameInterop(framework, clientState, objectTable, condition);
         _debugTrace = new DebugTraceService(1000);
         _modStateService = new ModStateService(_logger, _configService, _debugTrace);
         _backupService = new TextureBackupService(_logger, _configService, _penumbraIpc, _modStateService);

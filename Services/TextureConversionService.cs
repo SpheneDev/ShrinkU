@@ -190,6 +190,27 @@ public TextureConversionService(ILogger logger, PenumbraIpc penumbraIpc, Texture
             _lastChangeTriggerUtc = DateTime.UtcNow;
         };
 
+        _onResourceScanBecameReady = () =>
+        {
+            if (!_usedTextureFilesUpdatePending)
+                return;
+            _usedTextureFilesUpdatePending = false;
+            try { _logger.LogDebug("Resource scan became ready; running deferred used texture update"); } catch { }
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await UpdateAllModUsedTextureFilesAsync().ConfigureAwait(false);
+                    try { OnPlayerResourcesChanged?.Invoke(); } catch { }
+                    TryScheduleAutomaticConversion("resource-scan-ready");
+                }
+                catch (Exception ex)
+                {
+                    try { _logger.LogDebug(ex, "Failed to refresh used textures after resource scan became ready"); } catch { }
+                }
+            });
+        };
+
         
     }
 
@@ -204,6 +225,7 @@ public TextureConversionService(ILogger logger, PenumbraIpc penumbraIpc, Texture
         _penumbraIpc.ModSettingChanged += _onModSettingChanged;
         _penumbraIpc.ModsChanged += _onModsChanged;
         _penumbraIpc.PlayerResourcesChanged += _onPlayerResourcesChanged;
+        _penumbraIpc.ResourceScanBecameReady += _onResourceScanBecameReady;
         _subscriptionsAttached = true;
     }
 
@@ -218,6 +240,7 @@ public TextureConversionService(ILogger logger, PenumbraIpc penumbraIpc, Texture
         try { _penumbraIpc.ModSettingChanged -= _onModSettingChanged; } catch { }
         try { _penumbraIpc.ModsChanged -= _onModsChanged; } catch { }
         try { _penumbraIpc.PlayerResourcesChanged -= _onPlayerResourcesChanged; } catch { }
+        try { _penumbraIpc.ResourceScanBecameReady -= _onResourceScanBecameReady; } catch { }
         _subscriptionsAttached = false;
     }
 
@@ -1300,7 +1323,7 @@ public TextureConversionService(ILogger logger, PenumbraIpc penumbraIpc, Texture
         }
         // Build candidates only from currently-used textures for efficiency
         var traceUsed = PerfTrace.Step(_logger, "AutoCandidates UsedPaths");
-        var used = await _penumbraIpc.GetCurrentlyUsedTextureModPathsAsync().ConfigureAwait(false);
+        var used = await GetUsedModTexturePathsAsync().ConfigureAwait(false);
         traceUsed.Dispose();
         if (used.Count == 0)
             return new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
@@ -1426,7 +1449,7 @@ public TextureConversionService(ILogger logger, PenumbraIpc penumbraIpc, Texture
         var processed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            var used = await _penumbraIpc.GetCurrentlyUsedTextureModPathsAsync().ConfigureAwait(false);
+            var used = await GetUsedModTexturePathsAsync().ConfigureAwait(false);
             var mods = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var root = _penumbraIpc.ModDirectory ?? string.Empty;
             var usedPathPrefixes = await BuildUsedPathModPrefixesAsync().ConfigureAwait(false);
@@ -1462,7 +1485,7 @@ public TextureConversionService(ILogger logger, PenumbraIpc penumbraIpc, Texture
         try
         {
             var usedProcessed = await GetUsedModsProcessedAsync().ConfigureAwait(false);
-            var used = await _penumbraIpc.GetCurrentlyUsedTextureModPathsAsync().ConfigureAwait(false);
+            var used = await GetUsedModTexturePathsAsync().ConfigureAwait(false);
             var root = _penumbraIpc.ModDirectory ?? string.Empty;
             var usedPathPrefixes = await BuildUsedPathModPrefixesAsync().ConfigureAwait(false);
             foreach (var path in used)
@@ -1873,14 +1896,39 @@ public TextureConversionService(ILogger logger, PenumbraIpc penumbraIpc, Texture
             _logger.LogDebug("Penumbra API not available; used textures query aborted");
             return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
-        return await _penumbraIpc.GetCurrentlyUsedTextureModPathsAsync().ConfigureAwait(false);
+
+        var scan = await _penumbraIpc.GetCurrentlyUsedTextureModPathsDetailedAsync().ConfigureAwait(false);
+        if (scan.Status == PenumbraIpc.UsedTextureScanStatus.GameNotReady)
+            _usedTextureFilesUpdatePending = true;
+        return scan.TexturePaths;
     }
 
     public async Task UpdateAllModUsedTextureFilesAsync()
     {
+        if (Interlocked.CompareExchange(ref _usedTextureFilesUpdateRunning, 1, 0) != 0)
+        {
+            _logger.LogDebug("Skipping used texture update: another refresh is already running");
+            return;
+        }
+
         try
         {
-            var used = await GetUsedModTexturePathsAsync().ConfigureAwait(false);
+            _usedTextureFilesUpdatePending = true;
+            var scan = await _penumbraIpc.GetCurrentlyUsedTextureModPathsDetailedAsync().ConfigureAwait(false);
+            if (scan.Status == PenumbraIpc.UsedTextureScanStatus.GameNotReady)
+            {
+                _logger.LogDebug("Deferring used texture update until the character is loaded and no loading screen is active");
+                return;
+            }
+
+            _usedTextureFilesUpdatePending = false;
+            if (scan.Status != PenumbraIpc.UsedTextureScanStatus.Completed)
+            {
+                _logger.LogDebug("Skipping used texture state update: Penumbra scan did not complete");
+                return;
+            }
+
+            var used = scan.TexturePaths;
             var byMod = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             var root = _penumbraIpc.ModDirectory ?? string.Empty;
             var usedPathPrefixes = await BuildUsedPathModPrefixesAsync().ConfigureAwait(false);
@@ -1948,6 +1996,10 @@ public TextureConversionService(ILogger logger, PenumbraIpc penumbraIpc, Texture
             catch { }
         }
         catch { }
+        finally
+        {
+            Interlocked.Exchange(ref _usedTextureFilesUpdateRunning, 0);
+        }
     }
 
     public async Task<Dictionary<string, List<string>>> GetModTagsAsync()
@@ -2254,6 +2306,9 @@ public TextureConversionService(ILogger logger, PenumbraIpc penumbraIpc, Texture
     private readonly Action<ModSettingChange, Guid, string, bool>? _onModSettingChanged;
     private readonly Action? _onModsChanged;
     private readonly Action? _onPlayerResourcesChanged;
+    private readonly Action? _onResourceScanBecameReady;
+    private int _usedTextureFilesUpdateRunning;
+    private volatile bool _usedTextureFilesUpdatePending;
 
     public void Dispose()
     {
