@@ -160,7 +160,7 @@ public sealed partial class ConversionUI
         foreach (var (name, child) in OrderedChildrenPairs(node))
         {
             var fullPath = string.IsNullOrEmpty(pathPrefix) ? name : $"{pathPrefix}/{name}";
-            int modsTotal = 0, modsConverted = 0, texturesTotal = 0, texturesConverted = 0;
+            int modsTotal = 0, modsConverted = 0, texturesTotal = 0, texturesConverted = 0, modsBackedUp = 0;
             long origBytes = 0, compBytes = 0;
             var stack = new Stack<TableCatNode>();
             stack.Push(child);
@@ -168,50 +168,109 @@ public sealed partial class ConversionUI
             {
                 var cur = stack.Pop();
                 modsTotal += cur.Mods.Count;
+                var usedOnlyActive = _filterPenumbraUsedOnly;
+                var invSnapCat = _inventoryService?.Snapshot;
                 foreach (var m in cur.Mods)
                 {
-                    if (_scannedByMod.TryGetValue(m, out var files) && files != null)
-                        texturesTotal += files.Count;
-                    if (_cachedPerModSavings.TryGetValue(m, out var s) && s != null && s.ComparedFiles > 0)
-                        texturesConverted += s.ComparedFiles;
+                    _scannedByMod.TryGetValue(m, out var files);
+                    // Backup coverage is tracked for the tooltip declaration only - it must
+                    // never drive the converted counters (inventory header truth does).
+                    if (GetOrQueryModBackup(m) || GetOrQueryModTextureBackup(m) || GetOrQueryModPmp(m))
+                        modsBackedUp++;
+
+                    int modTexTotal;
+                    int modTexConverted;
+                    bool modInvBacked;
+                    if (usedOnlyActive)
+                    {
+                        // Category summaries must match the rows below them: count and size
+                        // only the textures actually in use, inventory-backed where possible.
+                        GetUsedOnlyCounts(m, files, out var uTotal, out var uConv, out var uInvBacked);
+                        modTexTotal = uTotal;
+                        modTexConverted = uConv;
+                        modInvBacked = uInvBacked;
+                        GetUsedOnlyVramSums(m, out var uOrigVram, out var uCurVram, out var uCovered);
+                        if (uCovered > 0)
+                        {
+                            origBytes += uOrigVram;
+                            compBytes += uCurVram;
+                        }
+                    }
                     else
                     {
-                        var snap = _modStateSnapshot ?? _modStateService.Snapshot();
-                        if (snap.TryGetValue(m, out var st) && st != null && st.ComparedFiles > 0)
-                            texturesConverted += st.ComparedFiles;
-                    }
-                    if (GetOrQueryModBackup(m))
-                        modsConverted++;
-
-                    int modTexCount = files != null ? files.Count : 0;
-                    if (modTexCount <= 0)
-                    {
-                        var snap2 = _modStateSnapshot ?? _modStateService.Snapshot();
-                        if (snap2.TryGetValue(m, out var st2) && st2 != null)
-                            modTexCount = Math.Max(0, st2.TotalTextures);
-                    }
-                    if (modTexCount > 0)
-                    {
-                        var modOrig = GetOrQueryModOriginalTotal(m);
-                        if (modOrig > 0) origBytes += modOrig;
-                    }
-                    var hasBackupM = GetOrQueryModBackup(m);
-                    if (hasBackupM)
-                    {
-                        var snap2 = _modStateSnapshot ?? _modStateService.Snapshot();
-                        if (modTexCount > 0 && snap2.TryGetValue(m, out var st3) && st3 != null && st3.CurrentBytes > 0 && st3.ComparedFiles > 0 && !st3.InstalledButNotConverted)
-                            compBytes += st3.CurrentBytes;
-                        else if (_cachedPerModSavings.TryGetValue(m, out var stats) && stats != null && stats.CurrentBytes > 0 && stats.ComparedFiles > 0)
+                        modTexTotal = files != null ? files.Count : 0;
+                        // Inventory header truth first - identical to the row brackets below;
+                        // backup comparison only as a transient fallback before the first scan.
+                        if (invSnapCat != null && invSnapCat.ByMod.TryGetValue(m, out var invCat) && invCat != null && invCat.FileCount > 0)
                         {
-                            if (modTexCount > 0)
-                                compBytes += stats.CurrentBytes;
+                            modInvBacked = true;
+                            modTexConverted = Math.Min(invCat.OptimalCompressedFiles, modTexTotal);
                         }
-                }
+                        else
+                        {
+                            modInvBacked = false;
+                            modTexConverted = 0;
+                            if (_cachedPerModSavings.TryGetValue(m, out var s) && s != null && s.ComparedFiles > 0)
+                                modTexConverted = s.ComparedFiles;
+                            else
+                            {
+                                var snap = _modStateSnapshot ?? _modStateService.Snapshot();
+                                if (snap.TryGetValue(m, out var st) && st != null && st.ComparedFiles > 0)
+                                    modTexConverted = st.ComparedFiles;
+                            }
+                        }
+                        texturesTotal += modTexTotal;
+                        texturesConverted += modTexConverted;
+
+                        int modTexCount = modTexTotal;
+                        if (modTexCount <= 0)
+                        {
+                            var snap2 = _modStateSnapshot ?? _modStateService.Snapshot();
+                            if (snap2.TryGetValue(m, out var st2) && st2 != null)
+                                modTexCount = Math.Max(0, st2.TotalTextures);
+                        }
+                        if (modTexCount > 0)
+                        {
+                            var modOrig = GetOrQueryModOriginalTotal(m);
+                            if (modOrig > 0) origBytes += modOrig;
+                        }
+                        var hasBackupM = GetOrQueryModBackup(m);
+                        if (hasBackupM)
+                        {
+                            var snap2 = _modStateSnapshot ?? _modStateService.Snapshot();
+                            if (modTexCount > 0 && snap2.TryGetValue(m, out var st3) && st3 != null && st3.CurrentBytes > 0 && st3.ComparedFiles > 0 && !st3.InstalledButNotConverted)
+                                compBytes += st3.CurrentBytes;
+                            else if (_cachedPerModSavings.TryGetValue(m, out var stats) && stats != null && stats.CurrentBytes > 0 && stats.ComparedFiles > 0)
+                            {
+                                if (modTexCount > 0)
+                                    compBytes += stats.CurrentBytes;
+                            }
+                        }
+                    }
+
+                    if (usedOnlyActive)
+                    {
+                        texturesTotal += modTexTotal;
+                        if (modInvBacked)
+                            texturesConverted += modTexConverted;
+                    }
+
+                    // A mod counts as done when the inventory proves every convertible texture
+                    // is BC7 - or when there is nothing convertible at all (vacuously done).
+                    if (modInvBacked && modTexTotal > 0)
+                    {
+                        if (modTexConverted >= modTexTotal)
+                            modsConverted++;
+                    }
+                    else if (modTexTotal == 0)
+                    {
+                        modsConverted++;
+                    }
                 }
                 foreach (var ch in cur.Children.Values)
                     stack.Push(ch);
             }
-            _folderCountsCache[fullPath] = (modsTotal, modsConverted, texturesTotal, Math.Min(texturesConverted, texturesTotal));
+            _folderCountsCache[fullPath] = (modsTotal, Math.Min(modsConverted, modsTotal), texturesTotal, Math.Min(texturesConverted, texturesTotal), modsBackedUp);
             _folderSizeCache[fullPath] = (origBytes, compBytes);
             BuildFolderCountsCache(child, visibleByMod, fullPath);
         }

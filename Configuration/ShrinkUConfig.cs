@@ -11,12 +11,6 @@ public enum TextureProcessingMode
     Automatic = 1,
 }
 
-public enum ModStateStorageMode
-{
-    JsonStateFiles = 0,
-    SqliteDatabase = 1,
-}
-
 public sealed class ShrinkUConfig : IPluginConfiguration
 {
     public int Version { get; set; } = 1;
@@ -31,13 +25,11 @@ public sealed class ShrinkUConfig : IPluginConfiguration
     public bool StrictPerModRestore { get; set; } = true;
     public bool DeleteOldBackupsOnVersionChange { get; set; } = false;
     // Conversion filters
-    public List<string> ExcludedModTags { get; set; } = new List<string> { "UI" };
     public List<string> KnownModTags { get; set; } = new List<string>();
     public HashSet<string> ExcludedMods { get; set; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     
     // Backup folder configuration
     public string BackupFolderPath { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "ShrinkU", "Backups");
-    public ModStateStorageMode ModStateStorageMode { get; set; } = ModStateStorageMode.SqliteDatabase;
 
     // UI layout persistence
     public float LeftPanelWidthPx { get; set; } = 0f;
@@ -61,6 +53,12 @@ public sealed class ShrinkUConfig : IPluginConfiguration
     public bool AutoRestoreInefficientMods { get; set; } = true;
 
     public Dictionary<string, ExternalChangeMarker> ExternalConvertedMods { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    // One-time startup cleanup: mods whose inventory-proven lack of conversion benefit
+    // made their persisted size measurements meaningless (or mislabeled, for BC7-on-disk
+    // mods without backup) had those measurements cleared once. Guard flag so the
+    // cleanup never runs twice.
+    public bool NoBenefitSizeDataCleanupDone { get; set; } = false;
 
     // Penumbra integration
     public bool ShowPenumbraButton { get; set; } = true;

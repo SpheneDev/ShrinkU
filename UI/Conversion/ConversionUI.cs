@@ -28,8 +28,21 @@ public sealed partial class ConversionUI : Window, IDisposable
     private string _scanFilter = string.Empty;
     private float _leftPanelWidthPx = 0f;
     private bool _leftWidthInitialized = false;
-    private const float FixedActionColumnWidth = 100f;
+    private const float FixedActionColumnWidth = 144f;
     private const float FixedFlatRowHeight = 23f;
+    private const float ActionSlotWidth = 24f;
+    private const float ActionSlotGap = 4f;
+    private const int ActionSlotCount = 5;
+    private const float TableScrollbarLaneBorderInset = 1f;
+    private const float FolderRowScrollbarLaneGap = 2f;
+    private float _measuredFooterHeight = 0f;
+    // Noise floor for conversion benefit: VRAM economics are absolute - savings below
+    // 1 MiB never justify a user action regardless of mod size, and mip-chain projection
+    // noise already exceeds that scale. The RoseBerry case (+656 bytes of "benefit"
+    // triggering a conversion that then flips the row to no-benefit) must not happen.
+    private const long BenefitDeadbandBytes = 1024L * 1024L;
+    private Vector2 _tableVisibleClipMin;
+    private Vector2 _tableVisibleClipMax;
     private float _scannedFileColWidth = 0f;
     private float _scannedSizeColWidth = 85f;
     private float _scannedCompressedColWidth = 85f;
@@ -41,6 +54,8 @@ public sealed partial class ConversionUI : Window, IDisposable
     private bool _filterNonConvertibleMods = true;
     private bool _filterInefficientMods = false;
     private HashSet<string> _penumbraUsedFiles = new(StringComparer.OrdinalIgnoreCase);
+    private HashSet<string> _penumbraUsedFilesNorm = new(StringComparer.OrdinalIgnoreCase);
+    private int _penumbraUsedFilesRevision = 0;
     private bool _loadingPenumbraUsed = false;
 
     // Folder structure and collection state
@@ -88,8 +103,6 @@ public sealed partial class ConversionUI : Window, IDisposable
     private DateTime _currentModStartedAt = DateTime.MinValue;
     // Tag filtering state
     private Dictionary<string, IReadOnlyList<string>> _modTags = new(StringComparer.OrdinalIgnoreCase);
-    private string _excludedTagsInput = string.Empty;
-    private HashSet<string> _excludedTagsNormalized = new(StringComparer.OrdinalIgnoreCase);
     // Expanded state tracking for table view
     private HashSet<string> _expandedMods = new(StringComparer.OrdinalIgnoreCase);
     private HashSet<string> _selectedEmptyMods = new(StringComparer.OrdinalIgnoreCase);
@@ -109,7 +122,7 @@ public sealed partial class ConversionUI : Window, IDisposable
     private string _folderSizeCacheSig = string.Empty;
     private Dictionary<string, (long orig, long comp)> _folderSizeCache = new(StringComparer.OrdinalIgnoreCase);
     private string _folderCountsCacheSig = string.Empty;
-    private Dictionary<string, (int modsTotal, int modsConverted, int texturesTotal, int texturesConverted)> _folderCountsCache = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, (int modsTotal, int modsConverted, int texturesTotal, int texturesConverted, int modsBackedUp)> _folderCountsCache = new(StringComparer.OrdinalIgnoreCase);
     
     
     private HashSet<string> _expandedFolders = new(StringComparer.OrdinalIgnoreCase);
@@ -138,6 +151,24 @@ public sealed partial class ConversionUI : Window, IDisposable
     private readonly ConcurrentDictionary<string, bool> _modsTouchedLastRun = new(StringComparer.OrdinalIgnoreCase);
     private DateTime _disableActionsUntilUtc = DateTime.MinValue;
     private readonly Dictionary<string, string> _fileOwnerMod = new(StringComparer.OrdinalIgnoreCase);
+
+    private float GetTableScrollbarLaneMinX()
+    {
+        return _tableVisibleClipMax.X - ImGui.GetStyle().ScrollbarSize - TableScrollbarLaneBorderInset;
+    }
+
+    private float GetFlatRowVisualHeight()
+    {
+        var cellPaddingY = ImGui.GetStyle().CellPadding.Y;
+        return MathF.Max(FixedFlatRowHeight, ImGui.GetFrameHeight() + (cellPaddingY * 2f));
+    }
+
+    private float GetFlatRowCenteredTextOffsetY()
+    {
+        var cellPaddingY = ImGui.GetStyle().CellPadding.Y;
+        var rowContentHeight = MathF.Max(0f, GetFlatRowVisualHeight() - (cellPaddingY * 2f));
+        return MathF.Max(0f, (rowContentHeight - ImGui.GetTextLineHeight()) * 0.5f);
+    }
 
     private struct ModCapabilities
     {
@@ -287,15 +318,14 @@ public sealed partial class ConversionUI : Window, IDisposable
         var hasPmpBackup = GetOrQueryModPmp(mod);
         var hasModBackup = GetOrQueryModBackup(mod);
         var hasAnyBackup = hasTexBackup || hasPmpBackup || hasModBackup;
-        var excluded = (!hasModBackup && !isOrphan && IsModExcludedByTags(mod))
-            || (_configService.Current.ExcludedMods != null && _configService.Current.ExcludedMods.Contains(mod));
+        var excluded = IsModConfigExcluded(mod);
         var autoMode = _configService.Current.TextureProcessingMode == TextureProcessingMode.Automatic;
         // Owner decision: mods with an existing backup may still be converted when the texture
         // inventory proves uncompressed files are currently on disk again (e.g. after a mod
         // update or restore). The conversion pipeline re-secures them via a freshness-checked
         // re-backup, so the restore target always matches the current mod version.
-        var canConvert = totalTextures > 0 && !excluded && (!hasAnyBackup || InventoryHasUncompressedFiles(mod));
-        var canBackup = totalTextures == 0 && !hasAnyBackup;
+        var canConvert = totalTextures > 0 && !excluded && ConversionHasBenefit(mod) && (!hasAnyBackup || InventoryHasUncompressedFiles(mod));
+        var canBackup = !hasAnyBackup;
         var canRestore = hasAnyBackup;
         if (autoMode && !isOrphan)
         {
@@ -316,6 +346,128 @@ public sealed partial class ConversionUI : Window, IDisposable
             VisibleFileCount = visibleCount,
         };
     }
+    // One-time startup cleanup (owner decision): mods whose size measurements cannot be
+    // truthful - the inventory proves conversion is pointless AND no backup comparison ever
+    // existed - get their persisted Original/Current/Compared/BytesSaved values cleared.
+    // The worst offender was the ComputeSavings fallback copying current BC7 disk size into
+    // "OriginalBytes" for mods compressed outside any backup, which mislabeled compressed
+    // size as uncompressed truth. Safety: only runs when the inventory scan is complete and
+    // non-empty; per mod requires an inventory row with actual file coverage - a broken or
+    // empty scan never wipes anything. Runs exactly once per installation (config flag).
+    private void RunNoBenefitSizeDataCleanupOnce()
+    {
+        try
+        {
+            if (_configService.Current.NoBenefitSizeDataCleanupDone)
+                return;
+            var snapshot = _inventoryService?.Snapshot;
+            if (snapshot == null || snapshot.ByMod.Count == 0)
+                return;
+            if (_modStateService == null)
+                return;
+            var stateSnap = _modStateService.Snapshot();
+            if (stateSnap == null || stateSnap.Count == 0)
+                return;
+            var cleared = 0;
+            _modStateService.BeginBatch();
+            try
+            {
+                foreach (var kvp in stateSnap)
+                {
+                    var mod = kvp.Key;
+                    var entry = kvp.Value;
+                    if (entry == null)
+                        continue;
+                    if (entry.HasTextureBackup || entry.HasPmpBackup)
+                        continue;
+                    if (entry.OriginalBytes == 0 && entry.CurrentBytes == 0 && entry.ComparedFiles == 0 && entry.BytesSaved == 0)
+                        continue;
+                    if (!snapshot.ByMod.TryGetValue(mod, out var inv) || inv == null || inv.FileCount <= 0)
+                        continue;
+                    if (inv.PotentialSavingsBytes >= BenefitDeadbandBytes)
+                        continue;
+                    _modStateService.ClearSizeMeasurements(mod);
+                    cleared++;
+                }
+            }
+            finally
+            {
+                _modStateService.EndBatch();
+            }
+            _configService.Current.NoBenefitSizeDataCleanupDone = true;
+            try { _configService.Save(); } catch (Exception ex) { _logger.LogError(ex, "Save after no-benefit cleanup failed"); }
+            _logger.LogInformation("No-benefit size data cleanup: cleared mislabeled measurements for {count} mods (inventory-backed, backupless entries only)", cleared);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "RunNoBenefitSizeDataCleanupOnce failed");
+        }
+    }
+
+    private bool IsNoBenefitRow(string mod)
+    {
+        try
+        {
+            var snapshot = _inventoryService?.Snapshot;
+            if (snapshot == null || !snapshot.ByMod.TryGetValue(mod, out var inv) || inv == null || inv.FileCount <= 0)
+                return false;
+            return inv.PotentialSavingsBytes < BenefitDeadbandBytes;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private long GetModInventoryVram(string mod)
+    {
+        try
+        {
+            var snapshot = _inventoryService?.Snapshot;
+            if (snapshot != null && snapshot.ByMod.TryGetValue(mod, out var inv) && inv != null)
+                return inv.VramBytes;
+        }
+        catch { }
+        return 0;
+    }
+
+    // Conversion benefit is inventory truth: the global scan parses every texture header and
+    // projects BC7 mip-chain math per file. Only a positive remaining potential justifies
+    // offering conversion at all. Without inventory coverage (transient startup) the legacy
+    // uncompressed-existence criterion applies so the button does not flicker.
+    private bool ConversionHasBenefit(string mod)
+    {
+        try
+        {
+            var snapshot = _inventoryService?.Snapshot;
+            if (snapshot == null || !snapshot.ByMod.TryGetValue(mod, out var inv) || inv == null || inv.FileCount <= 0)
+                return true;
+            return inv.PotentialSavingsBytes >= BenefitDeadbandBytes;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    // A mod is conversion-pointless when the inventory proves nothing would be gained AND
+    // nothing is converted yet. Such rows show no size columns and leave the footer totals
+    // untouched - displaying them as conversion candidates would imply savings that never exist.
+    private bool IsModConversionPointless(string mod)
+    {
+        try
+        {
+            var snapshot = _inventoryService?.Snapshot;
+            if (snapshot == null || !snapshot.ByMod.TryGetValue(mod, out var inv) || inv == null || inv.FileCount <= 0)
+                return false;
+            return inv.PotentialSavingsBytes < BenefitDeadbandBytes && inv.OptimalCompressedFiles == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private bool InventoryHasUncompressedFiles(string mod)
     {
         try
@@ -516,6 +668,9 @@ public sealed partial class ConversionUI : Window, IDisposable
         }
         catch { }
     }
+    private bool _usedReloadPending = false;
+    private string _usedReloadPendingReason = string.Empty;
+
     private void ReloadPenumbraUsedFiles(string reason)
     {
         try
@@ -523,42 +678,89 @@ public sealed partial class ConversionUI : Window, IDisposable
             if (!_filterPenumbraUsedOnly)
                 return;
             if (_loadingPenumbraUsed)
+            {
+                // Never drop a reload request: coalesce into a trailing-edge rescan.
+                // Penumbra change events arrive in bursts while scans are in flight;
+                // the in-flight scan often still captures the pre-change resolution.
+                _usedReloadPending = true;
+                _usedReloadPendingReason = reason;
                 return;
+            }
             TraceAction(reason, nameof(ReloadPenumbraUsedFiles));
             _loadingPenumbraUsed = true;
-            _ = _conversionService.GetUsedModTexturePathsAsync().ContinueWith(t =>
+            // Penumbra re-resolves paths and redraws actors asynchronously AFTER its change
+            // events fire - scanning immediately captures the pre-change resolution. The
+            // settle delay lets resolution converge; overlapping bursts coalesce through
+            // the trailing-edge flag above while this scan is in flight.
+            _ = Task.Run(async () =>
+            {
+                try { await Task.Delay(750).ConfigureAwait(false); } catch { }
+                return await _conversionService.GetUsedModTexturePathsDetailedAsync().ConfigureAwait(false);
+            }).ContinueWith(t =>
             {
                 try
                 {
-                    if (t.Status == TaskStatus.RanToCompletion && t.Result != null)
+                    if (t.Status == TaskStatus.RanToCompletion)
                     {
-                        var result = t.Result;
-                        bool changed = result.Count != _penumbraUsedFiles.Count
-                            || result.Any(p => !_penumbraUsedFiles.Contains(p))
-                            || _penumbraUsedFiles.Any(p => !result.Contains(p));
-                        if (changed)
-                        {
-                            _penumbraUsedFiles = result;
-                            if (_configService.Current.DebugTraceActions)
-                            {
-                                foreach (var p in result)
-                                    TraceAction(reason, "used-file", p);
-                            }
-                            _uiThreadActions.Enqueue(() =>
-                            {
-                                try { RefreshScanResults(false, reason); } catch { }
-                                _needsUIRefresh = true;
-                            });
-                        }
+                        var scan = t.Result;
+                        ApplyUsedScanResult(scan.Status, scan.TexturePaths, reason);
                     }
                 }
                 finally
                 {
                     _loadingPenumbraUsed = false;
+                    if (_usedReloadPending)
+                    {
+                        _usedReloadPending = false;
+                        var trailing = string.IsNullOrWhiteSpace(_usedReloadPendingReason) ? "trailing" : $"trailing-{_usedReloadPendingReason}";
+                        _usedReloadPendingReason = string.Empty;
+                        try { ReloadPenumbraUsedFiles(trailing); } catch { }
+                    }
                 }
             }, TaskScheduler.Default);
         }
         catch { }
+    }
+
+    private bool ApplyUsedScanResult(ShrinkU.Services.PenumbraIpc.UsedTextureScanStatus status, HashSet<string> result, string reason)
+    {
+        try
+        {
+            if (result == null)
+                result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            // Only completed scans are authoritative. GameNotReady (loading screens)
+            // and transient IPC failures must never overwrite the last known-good set -
+            // an empty result there would wipe every row, a partial one would corrupt it.
+            if (status != ShrinkU.Services.PenumbraIpc.UsedTextureScanStatus.Completed)
+            {
+                _logger.LogDebug("UsedFilter diag: trigger={trigger} status={status} kept-previous count={count}",
+                    reason, status, _penumbraUsedFiles.Count);
+                return false;
+            }
+            var added = result.Count(p => !_penumbraUsedFiles.Contains(p));
+            var removed = _penumbraUsedFiles.Count(p => !result.Contains(p));
+            bool changed = added > 0 || removed > 0 || result.Count != _penumbraUsedFiles.Count;
+            _logger.LogDebug("UsedFilter diag: trigger={trigger} status={status} count={count} added={added} removed={removed} applied={applied}",
+                reason, status, result.Count, added, removed, changed);
+            if (!changed)
+                return false;
+            _penumbraUsedFiles = result;
+            _penumbraUsedFilesRevision++;
+            _penumbraUsedFilesNorm = new HashSet<string>(result.Select(p => (p ?? string.Empty).Replace('/', '\\')), StringComparer.OrdinalIgnoreCase);
+            if (_configService.Current.DebugTraceActions)
+            {
+                foreach (var p in result)
+                    TraceAction(reason, "used-file", p);
+            }
+            _uiThreadActions.Enqueue(() =>
+            {
+                try { RefreshScanResults(false, reason); } catch { }
+                _needsUIRefresh = true;
+            });
+            return true;
+        }
+        catch { }
+        return false;
     }
     private void SubscribeStartupProgress(ShrinkU.Services.TextureConversionService conversion)
     {
@@ -596,7 +798,6 @@ public sealed partial class ConversionUI : Window, IDisposable
     private readonly Action<Penumbra.Api.Enums.ModSettingChange, Guid, string, bool> _onPenumbraModSettingChanged;
     private readonly Action<bool> _onPenumbraEnabledChanged;
     private readonly Action<string> _onExternalTexturesChanged;
-    private readonly Action _onExcludedTagsUpdated;
     private readonly Action _onExcludedModsUpdated;
     private readonly Action _onPlayerResourcesChanged;
     private readonly Action<string> _onModStateEntryChanged;
@@ -622,7 +823,7 @@ public sealed partial class ConversionUI : Window, IDisposable
         {
             _onInventoryUpdated = () =>
             {
-                try { _uiThreadActions.Enqueue(() => { _needsUIRefresh = true; }); } catch { }
+                try { _uiThreadActions.Enqueue(() => { _needsUIRefresh = true; RunNoBenefitSizeDataCleanupOnce(); }); } catch { }
             };
             try { _inventoryService.OnInventoryUpdated += _onInventoryUpdated; }
             catch (Exception ex) { _logger.LogError(ex, "Subscribe OnInventoryUpdated failed"); }
@@ -1183,7 +1384,7 @@ public sealed partial class ConversionUI : Window, IDisposable
                 if (!enabled)
                 {
                     // Penumbra disabled: clear used-only set and refresh UI
-                    try { _penumbraUsedFiles.Clear(); } catch { }
+                    try { _penumbraUsedFiles.Clear(); _penumbraUsedFilesNorm.Clear(); _penumbraUsedFilesRevision++; } catch { }
                     _uiThreadActions.Enqueue(() =>
                     {
                         try { RefreshScanResults(false, "penumbra-disabled"); } catch { }
@@ -1204,26 +1405,6 @@ public sealed partial class ConversionUI : Window, IDisposable
             _leftPanelWidthPx = _configService.Current.LeftPanelWidthPx;
             _leftWidthInitialized = true;
         }
-
-        // Initialize excluded tags state from config
-        var savedTags = _configService.Current.ExcludedModTags ?? new List<string>();
-        _excludedTagsInput = string.Join(", ", savedTags);
-        _excludedTagsNormalized = new HashSet<string>(savedTags.Select(NormalizeTag).Where(s => s.Length > 0), StringComparer.OrdinalIgnoreCase);
-
-        // Subscribe to excluded tags updates to refresh UI immediately
-        _onExcludedTagsUpdated = () =>
-        {
-            try
-            {
-                var tags = _configService.Current.ExcludedModTags ?? new List<string>();
-                _excludedTagsInput = string.Join(", ", tags);
-                _excludedTagsNormalized = new HashSet<string>(tags.Select(NormalizeTag).Where(s => s.Length > 0), StringComparer.OrdinalIgnoreCase);
-                _needsUIRefresh = true;
-                RefreshScanResults(false, "excluded-tags-updated");
-            }
-            catch { }
-        };
-        _configService.OnExcludedTagsUpdated += _onExcludedTagsUpdated;
 
         _onExcludedModsUpdated = () =>
         {
@@ -1249,18 +1430,7 @@ public sealed partial class ConversionUI : Window, IDisposable
         if (_filterPenumbraUsedOnly && _penumbraUsedFiles.Count == 0 && !_loadingPenumbraUsed)
         {
             _logger.LogDebug("Preloading Penumbra used textures set on initial open");
-            _loadingPenumbraUsed = true;
-            _ = _conversionService.GetUsedModTexturePathsAsync().ContinueWith(t =>
-            {
-                if (t.Status == TaskStatus.RanToCompletion && t.Result != null)
-                {
-                    _penumbraUsedFiles = t.Result;
-                    _logger.LogDebug("Loaded {count} currently used textures from Penumbra (initial)", _penumbraUsedFiles.Count);
-                    // Trigger a scan refresh to apply filter immediately
-                    try { RefreshScanResults(false, "penumbra-used-prefetch"); } catch { }
-                }
-                _loadingPenumbraUsed = false;
-            });
+            ReloadPenumbraUsedFiles("initial-open");
         }
 
         SubscribeStartupProgress(conversionService);
@@ -1458,8 +1628,6 @@ public sealed partial class ConversionUI : Window, IDisposable
         catch (Exception ex) { _logger.LogError(ex, "Unsubscribe OnPenumbraEnabledChanged failed"); }
         try { _conversionService.OnPlayerResourcesChanged -= _onPlayerResourcesChanged; }
         catch (Exception ex) { _logger.LogError(ex, "Unsubscribe OnPlayerResourcesChanged failed"); }
-        try { _configService.OnExcludedTagsUpdated -= _onExcludedTagsUpdated; }
-        catch (Exception ex) { _logger.LogError(ex, "Unsubscribe OnExcludedTagsUpdated failed"); }
         try { _modStateService.OnEntryChanged -= _onModStateEntryChanged; }
         catch (Exception ex) { _logger.LogError(ex, "Unsubscribe OnEntryChanged failed"); }
         if (_inventoryService != null && _onInventoryUpdated != null)
@@ -1522,33 +1690,21 @@ public sealed partial class ConversionUI : Window, IDisposable
                         if (token.IsCancellationRequested)
                             break;
 
-                        if (!IsOpen || !_filterPenumbraUsedOnly || _loadingPenumbraUsed || !_windowFocused)
+                        // No focus gate: mod changes happen in the Penumbra window or in
+                        // gameplay - exactly when this window is unfocused. The watcher is
+                        // the safety net that converges correctness regardless of events.
+                        if (!IsOpen || !_filterPenumbraUsedOnly || _loadingPenumbraUsed)
                             continue;
 
                         _loadingPenumbraUsed = true;
-                        var result = await _conversionService.GetUsedModTexturePathsAsync().ConfigureAwait(false);
+                        var scan = await _conversionService.GetUsedModTexturePathsDetailedAsync().ConfigureAwait(false);
                         try
                         {
-                            // Compare current vs new set; if changed, update and refresh UI
-                            bool changed = result.Count != _penumbraUsedFiles.Count
-                                || result.Any(p => !_penumbraUsedFiles.Contains(p))
-                                || _penumbraUsedFiles.Any(p => !result.Contains(p));
-                            if (changed)
-                            {
-                                _penumbraUsedFiles = result;
-                                _logger.LogDebug("Used-Only watcher updated: {count} files", _penumbraUsedFiles.Count);
-                                _uiThreadActions.Enqueue(() =>
-                                {
-                                    try { RefreshScanResults(false, "used-only-watcher-update"); } catch { }
-                                    _needsUIRefresh = true;
-                                });
-                                _usedWatcherIntervalMs = 3000;
-                            }
-                            else
-                            {
-                                var next = _usedWatcherIntervalMs * 2;
-                                _usedWatcherIntervalMs = next > 15000 ? 15000 : next;
-                            }
+                            // Fixed cadence, no backoff: the watcher is the only reliable detection
+                            // path (player-resource events do not fire for plain gear changes), so
+                            // its interval IS the user-visible latency. The scan is a few ms of IPC.
+                            ApplyUsedScanResult(scan.Status, scan.TexturePaths, "used-only-watcher");
+                            _usedWatcherIntervalMs = 2000;
                         }
                         finally
                         {
@@ -2142,6 +2298,94 @@ private void DrawCategoryTableNode(TableCatNode node, Dictionary<string, List<st
         return det?.Count ?? 0;
     }
 
+    // Used-only row counting: when the Penumbra Used Only filter is active, bracket counts
+    // must reflect the textures actually in use - never the full mod contents. The total is
+    // the scan-truth intersected with the live used set; the converted numerator prefers
+    // inventory per-file compression classes over the same intersection.
+    private void GetUsedOnlyCounts(string mod, List<string>? visibleFiles, out int usedTotal, out int usedConverted, out bool inventoryBacked)
+    {
+        usedTotal = 0;
+        usedConverted = 0;
+        inventoryBacked = false;
+        try
+        {
+            var usedNorm = _penumbraUsedFilesNorm;
+            if (usedNorm.Count == 0)
+                return;
+            List<string>? source = null;
+            if (_scannedByMod.TryGetValue(mod, out var scanned) && scanned != null)
+                source = scanned;
+            else
+                source = visibleFiles;
+            if (source != null)
+            {
+                for (var i = 0; i < source.Count; i++)
+                {
+                    var f = source[i];
+                    if (!string.IsNullOrWhiteSpace(f) && usedNorm.Contains(f.Replace('/', '\\')))
+                        usedTotal++;
+                }
+            }
+            var invSnap = _inventoryService?.Snapshot;
+            if (invSnap == null || !invSnap.ByMod.TryGetValue(mod, out var invRow) || invRow == null || invRow.FileCount <= 0)
+                return;
+            inventoryBacked = true;
+            var invFiles = invRow.Files;
+            for (var i = 0; i < invFiles.Count; i++)
+            {
+                var info = invFiles[i];
+                if (info == null || info.Class != ShrinkU.Helpers.TextureFormatMath.CompressionClass.OptimalCompressed)
+                    continue;
+                if (!string.IsNullOrWhiteSpace(info.FullPath) && usedNorm.Contains(info.FullPath.Replace('/', '\\')))
+                    usedConverted++;
+            }
+            // Inventory coverage can lag the scan during rescans; never let the numerator
+            // exceed the denominator regardless of timing skew.
+            if (usedConverted > usedTotal && usedTotal > 0)
+                usedConverted = usedTotal;
+        }
+        catch { }
+    }
+
+    // Used-only VRAM sums over the inventory per-file truth. origVram reconstructs the
+    // uncompressed footprint of already-compressed files via mip-chain math (32bpp source
+    // assumption); curVram is the exact current footprint. Unknown-class files contribute
+    // equally to both sides so they never fabricate savings.
+    private void GetUsedOnlyVramSums(string mod, out long origVram, out long curVram, out int coveredFiles)
+    {
+        origVram = 0;
+        curVram = 0;
+        coveredFiles = 0;
+        try
+        {
+            var usedNorm = _penumbraUsedFilesNorm;
+            if (usedNorm.Count == 0)
+                return;
+            var invSnap = _inventoryService?.Snapshot;
+            if (invSnap == null || !invSnap.ByMod.TryGetValue(mod, out var invRow) || invRow == null || invRow.FileCount <= 0)
+                return;
+            var invFiles = invRow.Files;
+            for (var i = 0; i < invFiles.Count; i++)
+            {
+                var info = invFiles[i];
+                if (info == null || string.IsNullOrWhiteSpace(info.FullPath))
+                    continue;
+                if (!usedNorm.Contains(info.FullPath.Replace('/', '\\')))
+                    continue;
+                coveredFiles++;
+                var cur = Math.Max(0, info.VramBytes);
+                curVram += cur;
+                if (info.Class == ShrinkU.Helpers.TextureFormatMath.CompressionClass.Uncompressed)
+                    origVram += cur;
+                else if (info.Class == ShrinkU.Helpers.TextureFormatMath.CompressionClass.Unknown)
+                    origVram += cur;
+                else
+                    origVram += Math.Max(cur, ShrinkU.Helpers.TextureFormatMath.ComputeReconstructedUncompressedBytes(info.Width, info.Height, info.MipCount));
+            }
+        }
+        catch { }
+    }
+
     // Human-readable size formatting
     private string FormatSize(long bytes)
     {
@@ -2254,18 +2498,6 @@ private void DrawCategoryTableNode(TableCatNode node, Dictionary<string, List<st
         ImGui.PopStyleColor();
     }
 
-    private static void PushButtonColors(Vector4 button, Vector4 hovered, Vector4 active, Vector4 text)
-    {
-        ImGui.PushStyleColor(ImGuiCol.Button, button);
-        ImGui.PushStyleColor(ImGuiCol.ButtonHovered, hovered);
-        ImGui.PushStyleColor(ImGuiCol.ButtonActive, active);
-        ImGui.PushStyleColor(ImGuiCol.Text, text);
-    }
-
-    private static void PopButtonColors()
-    {
-        ImGui.PopStyleColor(4);
-    }
 
     // Get per-mod original total bytes, preferring ModState; fallback to computed or backup manifest.
     private long GetOrQueryModOriginalTotal(string mod)
@@ -2428,14 +2660,9 @@ private void DrawCategoryTableNode(TableCatNode node, Dictionary<string, List<st
         var usedCount = GetUsedTextureCountForMod(mod, state);
         var totalCount = Math.Max(0, state?.TotalTextures ?? totalTexturesHint);
         var ratio = totalCount > 0 ? Math.Clamp((float)usedCount / totalCount, 0f, 1f) : 1f;
-        var cold = new Vector4(0.30f, 0.60f, 1.00f, 1f);
-        var hot = new Vector4(0.95f, 0.30f, 0.55f, 1f);
-        var t = ratio;
-        var iconColor = new Vector4(
-            cold.X + (hot.X - cold.X) * t,
-            cold.Y + (hot.Y - cold.Y) * t,
-            cold.Z + (hot.Z - cold.Z) * t,
-            1f);
+        // Neutral by design: usage ratio is information, not judgment - a mod using few of
+        // its textures is not worse than one using many, so no color scale is applied.
+        var iconColor = ImGui.GetStyle().Colors[(int)ImGuiCol.Text];
 
         ImGui.SameLine();
         ImGui.PushFont(UiBuilder.IconFont);
@@ -2452,23 +2679,9 @@ private void DrawCategoryTableNode(TableCatNode node, Dictionary<string, List<st
         ImGui.TextUnformatted($"ModDir: {mod}");
         if (!string.IsNullOrWhiteSpace(ver))
             ImGui.TextUnformatted($"Version: {ver}");
-        ImGui.TextUnformatted($"Used textures: {usedCount}");
+        ImGui.TextUnformatted($"Used textures: {usedCount} of {totalCount}");
         if (totalCount > 0)
-            ImGui.TextUnformatted($"Used ratio: {ratio * 100f:0.#}% ({usedCount}/{totalCount})");
-
-        var drawList = ImGui.GetWindowDrawList();
-        var p = ImGui.GetCursorScreenPos();
-        var w = 180f;
-        var h = 8f;
-        var red = ImGui.ColorConvertFloat4ToU32(new Vector4(0.92f, 0.33f, 0.33f, 1f));
-        var yellow = ImGui.ColorConvertFloat4ToU32(new Vector4(0.93f, 0.80f, 0.29f, 1f));
-        var green = ImGui.ColorConvertFloat4ToU32(new Vector4(0.35f, 0.88f, 0.45f, 1f));
-        drawList.AddRectFilledMultiColor(new Vector2(p.X, p.Y), new Vector2(p.X + w * 0.5f, p.Y + h), red, yellow, yellow, red);
-        drawList.AddRectFilledMultiColor(new Vector2(p.X + w * 0.5f, p.Y), new Vector2(p.X + w, p.Y + h), yellow, green, green, yellow);
-        var indicatorX = p.X + (w * ratio);
-        var white = ImGui.ColorConvertFloat4ToU32(new Vector4(1f, 1f, 1f, 1f));
-        drawList.AddLine(new Vector2(indicatorX, p.Y - 2f), new Vector2(indicatorX, p.Y + h + 2f), white, 2f);
-        ImGui.Dummy(new Vector2(w, h + 4f));
+            ImGui.TextUnformatted($"Share of mod in use: {ratio * 100f:0.#}%");
         ImGui.EndTooltip();
         return true;
     }
@@ -2821,37 +3034,17 @@ private void DrawCategoryTableNode(TableCatNode node, Dictionary<string, List<st
         return (tag ?? string.Empty).Trim();
     }
 
+    private bool IsModConfigExcluded(string mod)
+    {
+        return _configService.Current.ExcludedMods != null && _configService.Current.ExcludedMods.Contains(mod);
+    }
+
     private static string NormalizeExcludedModKey(string name)
     {
         if (string.IsNullOrWhiteSpace(name)) return string.Empty;
         var idx = name.IndexOf(" - ", StringComparison.Ordinal);
         if (idx > 0) return name.Substring(0, idx).Trim();
         return name.Trim();
-    }
-
-    private bool IsModExcludedByTags(string mod)
-    {
-        if (_excludedTagsNormalized.Count == 0)
-            return false;
-        if (string.IsNullOrEmpty(mod))
-            return false;
-        IReadOnlyList<string>? tags = null;
-        if (_modStateSnapshot != null && _modStateSnapshot.TryGetValue(mod, out var ms) && ms != null && ms.Tags != null)
-            tags = ms.Tags;
-        else if (_modTags.TryGetValue(mod, out var t) && t != null)
-            tags = t;
-        if (tags != null)
-        {
-            foreach (var t in tags)
-            {
-                var nt = NormalizeTag(t);
-                if (nt.Length == 0)
-                    continue;
-                if (_excludedTagsNormalized.Contains(nt))
-                    return true;
-            }
-        }
-        return false;
     }
 
     private bool IsModInefficient(string mod)
@@ -2990,7 +3183,7 @@ private void DrawCategoryTableNode(TableCatNode node, Dictionary<string, List<st
                 restorableSelected++;
             else
             {
-                if (!IsModExcludedByTags(mod))
+                if (!IsModConfigExcluded(mod))
                     convertableSelected++;
             }
         }
@@ -3007,7 +3200,7 @@ private void DrawCategoryTableNode(TableCatNode node, Dictionary<string, List<st
         {
             if (_fileOwnerMod.TryGetValue(texture, out var ownerMod))
             {
-                if (!GetOrQueryModBackup(ownerMod) && !IsModExcludedByTags(ownerMod))
+                if (!GetOrQueryModBackup(ownerMod) && !IsModConfigExcluded(ownerMod))
                     filteredTextures[texture] = Array.Empty<string>();
             }
         }

@@ -11,19 +11,69 @@ using Microsoft.Extensions.Logging;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using ShrinkU.Configuration;
+using ShrinkU.Helpers;
 using ShrinkU.Services;
 namespace ShrinkU.UI;
 public sealed partial class ConversionUI
 {
+    // Backgroundless icon action button: invisible interaction box, glyph-only rendering.
+    // Hover gives the glyph itself a modest glow (offset alpha passes + brighter core) -
+    // never a frame or button background. Hover is detected manually so the visual works
+    // inside Disabled scopes as well; clicking still follows the normal item interaction.
+    private bool DrawGlowActionButton(string id, FontAwesomeIcon icon, float width, Vector4 accent, bool enabledVisual)
+    {
+        var height = ImGui.GetFrameHeight();
+        var boxMin = ImGui.GetCursorScreenPos();
+        var clicked = ImGui.InvisibleButton(id, new Vector2(width, height));
+        var boxMax = boxMin + new Vector2(width, height);
+        var hovered = ImGui.IsMouseHoveringRect(boxMin, boxMax, false) && !ImGui.IsPopupOpen(string.Empty, ImGuiPopupFlags.AnyPopup);
+        var active = hovered && ImGui.IsMouseDown(ImGuiMouseButton.Left);
+        ImGui.PushFont(UiBuilder.IconFont);
+        var glyph = icon.ToIconString();
+        var glyphSize = ImGui.CalcTextSize(glyph);
+        var glyphPos = new Vector2(boxMin.X + (width - glyphSize.X) * 0.5f, boxMin.Y + (height - glyphSize.Y) * 0.5f);
+        var drawList = ImGui.GetWindowDrawList();
+        Vector4 core;
+        if (!enabledVisual)
+        {
+            core = new Vector4(accent.X, accent.Y, accent.Z, 0.22f);
+        }
+        else if (active)
+        {
+            core = new Vector4(MathF.Min(1f, accent.X * 1.25f), MathF.Min(1f, accent.Y * 1.25f), MathF.Min(1f, accent.Z * 1.25f), 1f);
+        }
+        else if (hovered)
+        {
+            core = new Vector4(MathF.Min(1f, accent.X * 1.35f), MathF.Min(1f, accent.Y * 1.35f), MathF.Min(1f, accent.Z * 1.35f), 1f);
+        }
+        else
+        {
+            core = new Vector4(accent.X, accent.Y, accent.Z, 0.78f);
+        }
+        if (enabledVisual && hovered)
+        {
+            var glowColor = ImGui.GetColorU32(new Vector4(accent.X, accent.Y, accent.Z, active ? 0.34f : 0.22f));
+            drawList.AddText(glyphPos + new Vector2(1f, 0f), glowColor, glyph);
+            drawList.AddText(glyphPos + new Vector2(-1f, 0f), glowColor, glyph);
+            drawList.AddText(glyphPos + new Vector2(0f, 1f), glowColor, glyph);
+            drawList.AddText(glyphPos + new Vector2(0f, -1f), glowColor, glyph);
+        }
+        drawList.AddText(glyphPos, ImGui.GetColorU32(core), glyph);
+        ImGui.PopFont();
+        return clicked;
+    }
+
     private void DrawModFlatRow_ViewImpl(FlatRow row, Dictionary<string, List<string>> visibleByMod)
     {
         var mod = row.Mod;
         var files = visibleByMod.TryGetValue(mod, out var list) ? list : new List<string>();
         var isOrphan = _orphaned.Any(x => string.Equals(x.ModFolderName, mod, StringComparison.OrdinalIgnoreCase));
         var hasBackup = GetOrQueryModBackup(mod);
-        bool excludedByTags = (!hasBackup && !isOrphan && IsModExcludedByTags(mod));
-        var excluded = excludedByTags || (_configService.Current.ExcludedMods != null && _configService.Current.ExcludedMods.Contains(mod));
+        var excluded = IsModConfigExcluded(mod);
         int totalAll = GetTotalTexturesForMod(mod, files);
+        var modStateEarly = (_modStateSnapshot ?? _modStateService.Snapshot()).TryGetValue(mod, out var msEarly) ? msEarly : null;
+        var compressedMeasuredEarly = !isOrphan && hasBackup && modStateEarly != null && modStateEarly.CurrentBytes > 0 && !modStateEarly.InstalledButNotConverted;
+        var noBenefitRow = !_filterPenumbraUsedOnly && !isOrphan && totalAll > 0 && !compressedMeasuredEarly && IsNoBenefitRow(mod);
         int convertedAll = 0;
         if (totalAll > 0)
         {
@@ -43,21 +93,36 @@ public sealed partial class ConversionUI
         var invSnapRow = _inventoryService?.Snapshot;
         if (invSnapRow != null && invSnapRow.ByMod.TryGetValue(mod, out var invRow) && invRow != null && invRow.FileCount > 0)
             displayConverted = Math.Min(invRow.OptimalCompressedFiles, totalAll);
+        long usedOnlyOrigVram = 0;
+        long usedOnlyCurVram = 0;
+        var usedOnlySizesBacked = false;
+        if (_filterPenumbraUsedOnly && !isOrphan)
+        {
+            GetUsedOnlyCounts(mod, files, out var usedTotal, out var usedConverted, out var usedInventoryBacked);
+            if (usedTotal > 0)
+            {
+                totalAll = usedTotal;
+                if (usedInventoryBacked)
+                {
+                    displayConverted = Math.Min(usedConverted, totalAll);
+                    convertedAll = displayConverted;
+                }
+            }
+            GetUsedOnlyVramSums(mod, out usedOnlyOrigVram, out usedOnlyCurVram, out var usedOnlyCovered);
+            usedOnlySizesBacked = usedOnlyCovered > 0;
+        }
         var isNonConvertible = totalAll == 0;
 
         ImGui.TableSetColumnIndex(0);
         var modCellMin = ImGui.GetCursorScreenPos();
         var modCellWidth = ImGui.GetColumnWidth();
         var cellPaddingY = ImGui.GetStyle().CellPadding.Y;
-        var rowContentHeight = MathF.Max(0f, FixedFlatRowHeight - (cellPaddingY * 2f));
-        var textLineHeight = ImGui.GetTextLineHeight();
-        const float modRowVisualNudgeY = 1.5f;
-        var centeredTextOffsetY = MathF.Max(0f, (rowContentHeight - textLineHeight) * 0.5f) + modRowVisualNudgeY;
+        var centeredTextOffsetY = GetFlatRowCenteredTextOffsetY();
         var modRowCursor = ImGui.GetCursorPos();
-        ImGui.SetCursorPos(new Vector2(modRowCursor.X + row.Depth * 16f, modRowCursor.Y + centeredTextOffsetY));
+        ImGui.SetCursorPos(new Vector2(modRowCursor.X + row.Depth * 16f + (row.Depth > 0 ? 12f : 0f), modRowCursor.Y + centeredTextOffsetY));
         var nodeFlags = ImGuiTreeNodeFlags.NoTreePushOnOpen | ImGuiTreeNodeFlags.SpanFullWidth;
         if (!_configService.Current.ShowModFilesInOverview)
-            nodeFlags |= ImGuiTreeNodeFlags.Bullet | ImGuiTreeNodeFlags.Leaf;
+            nodeFlags |= ImGuiTreeNodeFlags.Leaf | ImGuiTreeNodeFlags.NoTreePushOnOpen;
         string header;
         if (hasBackup)
             header = ShrinkU.Helpers.ConversionUiHelpers.FormatHeader(ResolveModDisplayName(mod), displayConverted, totalAll);
@@ -67,10 +132,12 @@ public sealed partial class ConversionUI
         ImGui.SetNextItemOpen(open, ImGuiCond.Always);
         if (excluded)
             header = string.Concat(header, " [Excluded]");
+        var expandableFiles = _configService.Current.ShowModFilesInOverview && files.Count > 0;
         var iconCursorPos = ImGui.GetCursorPos();
         var iconCellWidth = MathF.Max(16f, ImGui.GetFrameHeight() - 2f);
         var iconText = FontAwesomeIcon.Cube.ToIconString();
-        ImGui.SetCursorPosX(iconCursorPos.X + iconCellWidth + ImGui.GetStyle().ItemInnerSpacing.X);
+        if (expandableFiles)
+            ImGui.SetCursorPosX(iconCursorPos.X + iconCellWidth + ImGui.GetStyle().ItemInnerSpacing.X);
         ImGui.PushStyleColor(ImGuiCol.Header, Vector4.Zero);
         ImGui.PushStyleColor(ImGuiCol.HeaderHovered, Vector4.Zero);
         ImGui.PushStyleColor(ImGuiCol.HeaderActive, Vector4.Zero);
@@ -186,7 +253,16 @@ public sealed partial class ConversionUI
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip("This mod is smaller when not converted");
         }
-        ImGui.SetCursorPos(iconCursorPos);
+        if (expandableFiles)
+        {
+            ImGui.SetCursorPos(iconCursorPos);
+        }
+        else
+        {
+            var bulletSlotCenterX = iconCursorPos.X + ImGui.GetFrameHeight() * 0.5f;
+            var glyphW = ImGui.CalcTextSize(FontAwesomeIcon.Cube.ToIconString()).X;
+            ImGui.SetCursorPos(new Vector2(bulletSlotCenterX - glyphW * 0.5f, iconCursorPos.Y));
+        }
         ImGui.PushFont(UiBuilder.IconFont);
         Vector4 iconColor = new Vector4(1f, 1f, 1f, 1f);
         if (_modEnabledStates.TryGetValue(mod, out var stEnabledPre) && stEnabledPre.Enabled)
@@ -214,7 +290,7 @@ public sealed partial class ConversionUI
                 disableReason = "Mod has no textures.";
         }
         var anyPopupOpen = ImGui.IsPopupOpen(string.Empty, ImGuiPopupFlags.AnyPopup);
-        var rowHeight = FixedFlatRowHeight;
+        var rowHeight = GetFlatRowVisualHeight();
         var modCellHoverMin = new Vector2(modCellMin.X, modCellMin.Y - cellPaddingY);
         var modCellHoverMax = new Vector2(modCellMin.X + modCellWidth, modCellMin.Y - cellPaddingY + rowHeight);
         var hoveredModCell = ImGui.IsMouseHoveringRect(modCellHoverMin, modCellHoverMax, true) && !anyPopupOpen;
@@ -260,16 +336,40 @@ public sealed partial class ConversionUI
             {
                 // Live truth from texture headers: the backup-comparison count cannot reflect
                 // files that were reinstalled/updated/restored after conversion.
-                ImGui.TextUnformatted($"Textures: {invTip.OptimalCompressedFiles}/{totalAll} converted to BC7");
+                // displayConverted already carries the used-only adjustment when the filter is on.
+                ImGui.TextUnformatted($"Textures: {displayConverted}/{totalAll} converted to BC7");
             }
             else
             {
                 ImGui.TextUnformatted($"Textures: {(showConvertedCountTip ? convertedAll : 0)}/{totalAll} tracked in backup");
             }
+            if (_filterPenumbraUsedOnly && !isOrphan)
+            {
+                ImGui.TextUnformatted("Counts limited to textures currently in use (Penumbra Used Only filter active)");
+                ImGui.TextUnformatted("Sizes are VRAM of in-use textures only; uncompressed sizes of already-converted files are reconstructed estimates (32bpp mip-chain math)");
+            }
             if (comparedFilesTip > 0)
                 ImGui.TextUnformatted($"Compared: {comparedFilesTip}");
-            ImGui.TextUnformatted($"Uncompressed: {FormatSize(origBytesTip)}");
-            var compText = compBytesTip > 0 ? $"{FormatSize(compBytesTip)} ({reductionPctTip:0.00}% reduction)" : "-";
+            var exclInfo = _conversionService.GetUiExclusionInfo(mod);
+            if (exclInfo != null)
+            {
+                if (exclInfo.UiFilteredCount > 0)
+                    ImGui.TextUnformatted($"Interface textures: {exclInfo.UiFilteredCount} present (ui/ or common/font/ game paths) - never converted, never counted");
+                if (exclInfo.OrphanFilteredCount > 0)
+                    ImGui.TextUnformatted($"Orphan files: {exclInfo.OrphanFilteredCount} without redirection - never loaded by the game, excluded");
+            }
+            var tipOrig = origBytesTip;
+            var tipComp = compBytesTip;
+            if (usedOnlySizesBacked)
+            {
+                tipOrig = usedOnlyOrigVram;
+                tipComp = usedOnlyCurVram;
+            }
+            if (noBenefitRow)
+                ImGui.TextUnformatted("No conversion benefit: inventory proves BC7 would not help these textures - size is the real texture footprint, compression not applicable");
+            var tipReduction = tipOrig > 0 && tipComp > 0 ? MathF.Max(0f, (float)(tipOrig - tipComp) / tipOrig * 100f) : reductionPctTip;
+            ImGui.TextUnformatted($"Uncompressed: {FormatSize(tipOrig)}");
+            var compText = tipComp > 0 ? $"{FormatSize(tipComp)} ({tipReduction:0.00}% reduction)" : "-";
             ImGui.TextUnformatted($"Compressed: {compText}");
             var texturesEnabled = _configService.Current.EnableBackupBeforeConversion;
             var pmpEnabled = _configService.Current.EnableFullModBackupBeforeConversion;
@@ -316,8 +416,27 @@ public sealed partial class ConversionUI
         var col2Cursor = ImGui.GetCursorPos();
         ImGui.SetCursorPosY(col2Cursor.Y + centeredTextOffsetY);
         long modOriginalBytes = modState != null && modState.OriginalBytes > 0 ? modState.OriginalBytes : GetOrQueryModOriginalTotal(mod);
-        var hideStatsForNoTextures = totalAll == 0;
-        if (hideStatsForNoTextures)
+        var usedFilterSuppressesSizes = false;
+        if (_filterPenumbraUsedOnly && !isOrphan)
+        {
+            if (usedOnlySizesBacked)
+                modOriginalBytes = usedOnlyOrigVram;
+            else
+                usedFilterSuppressesSizes = true;
+        }
+        // Owner compromise: rows without conversion benefit keep their real texture
+        // footprint visible (inventory VRAM truth) instead of blanking - the textures
+        // exist and occupy VRAM, but compressed must show not-compressible explicitly.
+        var hideStatsForNoTextures = totalAll == 0 || usedFilterSuppressesSizes;
+        if (noBenefitRow)
+        {
+            var footprint = GetModInventoryVram(mod);
+            if (footprint > 0)
+                DrawRightAlignedSize(footprint);
+            else
+                ImGui.TextUnformatted("");
+        }
+        else if (hideStatsForNoTextures || modOriginalBytes <= 0)
             ImGui.TextUnformatted("");
         else
             DrawRightAlignedSize(modOriginalBytes);
@@ -329,8 +448,18 @@ public sealed partial class ConversionUI
         var hideCompressed = modState != null && modState.InstalledButNotConverted;
         if (!isOrphan && hasBackup && modState != null && modState.CurrentBytes > 0 && !hideCompressed)
             modCurrentBytes = modState.CurrentBytes;
+        if (usedOnlySizesBacked)
+            modCurrentBytes = usedOnlyCurVram;
+        else if (usedFilterSuppressesSizes)
+            modCurrentBytes = 0;
         if (hideStatsForNoTextures)
             ImGui.TextUnformatted("");
+        else if (noBenefitRow && modCurrentBytes <= 0)
+        {
+            DrawRightAlignedTextColored("n/a", _compressedTextColor);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Not compressible: the inventory proves BC7 compression would not benefit these textures.");
+        }
         else if (modCurrentBytes <= 0)
             DrawRightAlignedTextColored("-", _compressedTextColor);
         else
@@ -343,227 +472,17 @@ public sealed partial class ConversionUI
         var hasTexBackup = GetOrQueryModTextureBackup(mod);
         var hasPmpBackup = GetOrQueryModPmp(mod);
         var anyBackup = hasBackup || hasTexBackup || hasPmpBackup;
-        using (var _dDelete = ImRaii.Disabled(ActionsDisabled() || !anyBackup))
-        {
-            ImGui.PushFont(UiBuilder.IconFont);
-            if (ImGui.Button($"{FontAwesomeIcon.Trash.ToIconString()}##delete-icon-{mod}", new Vector2(24, 0)))
-            {
-                if (ImGui.GetIO().KeyCtrl)
-                    TryDeleteModEntryAndBackups(mod, "delete-entry-ctrl");
-                else
-                    SetStatus("Hold CTRL while clicking delete to remove entry and backups.");
-            }
-            ImGui.PopFont();
-        }
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ShowTooltip(anyBackup ? "Hold CTRL and click to delete entry and backups." : "Delete is only available when backups exist.");
-        ImGui.SameLine();
-        if (totalAll > 0 && !isOrphan)
-        {
-            var autoMode = _configService.Current.TextureProcessingMode == TextureProcessingMode.Automatic;
-            var showRestore = anyBackup && !(modState != null && modState.InstalledButNotConverted);
-            // Owner decision: conversion is offered alongside restore when the inventory proves
-            // uncompressed files are present again - the backup being in place makes it safe.
-            var rowCaps = EvaluateModCapabilities(mod);
-            var showConvert = rowCaps.CanConvert;
-            var dualMode = showRestore && showConvert;
-            if (showConvert)
-            {
-                PushButtonColors(ShrinkUColors.ConvertButton, ShrinkUColors.ConvertButtonHovered, ShrinkUColors.ConvertButtonActive, ShrinkUColors.ButtonTextOnAccent);
-                var convertDisabled = excluded;
-                using (var _d = ImRaii.Disabled(ActionsDisabled() || convertDisabled))
-                {
-                ImGui.PushFont(UiBuilder.IconFont);
-                var convertClicked = ImGui.Button($"{FontAwesomeIcon.Compress.ToIconString()}##convert-{mod}", new Vector2(24, 0));
-                ImGui.PopFont();
-                if (convertClicked)
-                {
-                    List<string>? allFilesForMod = null;
-                    if (_scannedByMod.TryGetValue(mod, out var all) && all != null && all.Count > 0)
-                        allFilesForMod = all;
-                    ResetConversionProgress();
-                    ResetRestoreProgress();
-                    _ = Task.Run(async () =>
-                    {
-                        var all = allFilesForMod;
-                        if (all == null || all.Count == 0)
-                        {
-                            try
-                            {
-                                var scanned = await _conversionService.GetModTextureFilesAsync(mod).ConfigureAwait(false);
-                                all = scanned ?? new List<string>();
-                                _uiThreadActions.Enqueue(() => { _scannedByMod[mod] = all; _needsUIRefresh = true; });
-                            }
-                            catch (Exception ex) { _logger.LogError(ex, "GetModTextureFilesAsync failed for {mod}", mod); }
-                        }
-                        var toConvert = BuildToConvert(all ?? new List<string>());
-                        await _conversionService.StartConversionAsync(toConvert).ConfigureAwait(false);
-                    });
-                }
-                if (convertDisabled && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-                    ShowTooltip(excluded ? "Mod excluded by tags." : "Processing in progress.");
-                PopButtonColors();
-                if (!convertDisabled) ShowTooltip(dualMode ? "Convert: compress the uncompressed textures of this mod (backup secured)." : "Convert all textures for this mod.");
-                }
-                if (dualMode)
-                    ImGui.SameLine();
-            }
-            if (showRestore)
-            {
-                var defaultTextColor = ImGui.GetStyle().Colors[(int)ImGuiCol.Text];
-                PushButtonColors(ShrinkUColors.RestoreButton, ShrinkUColors.RestoreButtonHovered, ShrinkUColors.RestoreButtonActive, ShrinkUColors.ButtonTextOnAccent);
-                var restoreDisabledByAuto = autoMode && !isOrphan;
-                using (var _d = ImRaii.Disabled(ActionsDisabled() || excluded || restoreDisabledByAuto))
-                {
-                ImGui.PushFont(UiBuilder.IconFont);
-                var restoreClicked = ImGui.Button($"{FontAwesomeIcon.Undo.ToIconString()}##restore-{mod}", new Vector2(24, 0));
-                ImGui.PopFont();
-                if (restoreClicked)
-                {
-                    var hasPmpForClick = GetOrQueryModPmp(mod);
-                    if (hasPmpForClick)
-                    {
-                        ImGui.OpenPopup($"restorectx-{mod}");
-                    }
-                    else
-                    {
-                        StartLatestTextureRestoreForMod(mod, "restore-flat", "RedrawPlayer after reinstall failed");
-                    }
-                }
-                if ((excluded || restoreDisabledByAuto) && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-                    ShowTooltip(excluded ? "Mod excluded by tags." : "Automatic mode: restore disabled for installed mods.");
-                PopButtonColors();
-                if (!(excluded || restoreDisabledByAuto))
-                    ShowTooltip("Restore: bring back the uncompressed original files of this mod.");
-                }
-                if (ImGui.BeginPopup($"restorectx-{mod}"))
-                {
-                    using var _popupText = ImRaii.PushColor(ImGuiCol.Text, defaultTextColor);
-                    var hasTexBk = GetOrQueryModTextureBackup(mod);
-                    using (var _d2 = ImRaii.Disabled(!hasTexBk))
-                    {
-                        if (ImGui.MenuItem("Restore textures"))
-                        {
-                            StartLatestTextureRestoreForMod(mod, "restore-flat-context", "RedrawPlayer after flat restore failed");
-                        }
-                    }
-                    if (ImGui.MenuItem("Restore PMP"))
-                    {
-                        TryStartPmpRestoreNewest(mod, "pmp-restore-flat-context-newest", false, true, false, false, true);
-                    }
-                    ImGui.EndPopup();
-                }
-            }
-        }
+        var autoMode = _configService.Current.TextureProcessingMode == TextureProcessingMode.Automatic;
+        var rowCaps = EvaluateModCapabilities(mod);
+        var modBenefit = ConversionHasBenefit(mod);
 
-        if (totalAll == 0)
-        {
-            if (anyBackup)
-            {
-                if (hasPmpBackup && !isOrphan)
-                {
-                    PushButtonColors(ShrinkUColors.ReinstallButton, ShrinkUColors.ReinstallButtonHovered, ShrinkUColors.ReinstallButtonActive, ShrinkUColors.ButtonTextOnAccent);
-                    using (var _d = ImRaii.Disabled(ActionsDisabled()))
-                    {
-                    ImGui.PushFont(UiBuilder.IconFont);
-                    var reinstallClicked = ImGui.Button($"{FontAwesomeIcon.Download.ToIconString()}##reinstall-{mod}", new Vector2(24, 0));
-                    ImGui.PopFont();
-                    if (reinstallClicked)
-                    {
-                        _running = true;
-                        ResetBothProgress();
-                        var progress = new Progress<(string, int, int)>(e => { _currentTexture = e.Item1; _backupIndex = e.Item2; _backupTotal = e.Item3; });
-                        _ = _backupService.ReinstallModFromLatestPmpAsync(mod, progress, CancellationToken.None)
-                            .ContinueWith(t =>
-                            {
-                                var success = t.Status == TaskStatus.RanToCompletion && t.Result;
-                                _uiThreadActions.Enqueue(() =>
-                                {
-                                    SetStatus(success ? $"Reinstall completed for {mod}" : $"Reinstall failed for {mod}");
-                                    _disableActionsUntilUtc = DateTime.UtcNow.AddSeconds(2);
-                                    _needsUIRefresh = true;
-                                    ClearModCaches(mod);
-                                    RefreshModState(mod, "reinstall-completed-flat");
-                                });
-                                ResetBothProgress();
-                                _uiThreadActions.Enqueue(() => { _running = false; });
-                            }, TaskScheduler.Default);
-                    }
-                    ShowTooltip("Reinstall mod from PMP backup.");
-                    }
-                    PopButtonColors();
-                }
-                else if (!isOrphan)
-                {
-                    PushButtonColors(ShrinkUColors.RestoreButton, ShrinkUColors.RestoreButtonHovered, ShrinkUColors.RestoreButtonActive, ShrinkUColors.ButtonTextOnAccent);
-                    using (var _d = ImRaii.Disabled(ActionsDisabled()))
-                    {
-                    ImGui.PushFont(UiBuilder.IconFont);
-                    var restoreNcClicked = ImGui.Button($"{FontAwesomeIcon.Undo.ToIconString()}##restore-{mod}", new Vector2(24, 0));
-                    ImGui.PopFont();
-                    if (restoreNcClicked)
-                    {
-                        StartLatestTextureRestoreForMod(mod, "restore-flat-nonconvertible", "RedrawPlayer after reinstall failed");
-                    }
-                    ShowTooltip("Restore textures from backup.");
-                    }
-                    PopButtonColors();
-                }
-            }
-            else
-            {
-                PushButtonColors(ShrinkUColors.Accent, ShrinkUColors.AccentHovered, ShrinkUColors.AccentActive, ShrinkUColors.ButtonTextOnAccent);
-                using (var _d = ImRaii.Disabled(isOrphan || ActionsDisabled()))
-                {
-                ImGui.PushFont(UiBuilder.IconFont);
-                var backupClicked = ImGui.Button($"{FontAwesomeIcon.Save.ToIconString()}##backup-{mod}", new Vector2(24, 0));
-                ImGui.PopFont();
-                if (backupClicked)
-                {
-                    _running = true;
-                    ResetBothProgress();
-                    SetStatus($"Creating full mod backup (PMP) for {mod}");
-                    var progress = new Progress<(string,int,int)>(e => { _currentTexture = e.Item1; _backupIndex = e.Item2; _backupTotal = e.Item3; });
-                    _ = _backupService.CreateFullModBackupAsync(mod, progress, CancellationToken.None)
-                        .ContinueWith(t =>
-                        {
-                            var success = t.Status == TaskStatus.RanToCompletion && t.Result;
-                            _uiThreadActions.Enqueue(() => { SetStatus(success ? $"Backup completed for {mod}" : $"Backup failed for {mod}"); });
-                            try { RefreshModState(mod, "manual-pmp-backup-button"); }
-                            catch (Exception ex) { _logger.LogError(ex, "RefreshModState after manual PMP backup failed for {mod}", mod); }
-                            _ = _backupService.ComputeSavingsForModAsync(mod).ContinueWith(ps =>
-                            {
-                                if (ps.Status == TaskStatus.RanToCompletion)
-                                {
-                                    try { _cachedPerModSavings[mod] = ps.Result; } catch { }
-                                    _uiThreadActions.Enqueue(() => { _perModSavingsRevision++; _footerTotalsDirty = true; _needsUIRefresh = true; });
-                                }
-                            }, TaskScheduler.Default);
-                            _ = _backupService.HasBackupForModAsync(mod).ContinueWith(async bt =>
-                            {
-                                if (bt.Status == TaskStatus.RanToCompletion)
-                                {
-                                    bool any = bt.Result;
-                                    try
-                                    {
-                                        var hasPmp = await _backupService.HasPmpBackupForModAsync(mod).ConfigureAwait(false);
-                                        any = any || hasPmp;
-                                    }
-                                    catch (Exception ex) { _logger.LogError(ex, "HasPmpBackup check failed for {mod}", mod); }
-                                    _cacheService.SetModHasBackup(mod, any);
-                                    _modsWithPmpCache[mod] = true;
-                                }
-                            }, TaskScheduler.Default).Unwrap().ContinueWith(t => { if (t.IsFaulted) _logger.LogError(t.Exception, "HasBackupForModAsync continuation failed for {mod}", mod); }, TaskScheduler.Default);
-                            _uiThreadActions.Enqueue(() => { _running = false; ResetBothProgress(); });
-                        }, TaskScheduler.Default);
-                }
-                if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-                    ShowTooltip("Create a full mod backup (PMP).");
-                PopButtonColors();
-                }
-            }
-        }
-
+        // Fixed action slots: every button is ALWAYS rendered at its own position regardless
+        // of applicability - positions never shift. Inapplicable actions render disabled with
+        // an explanatory tooltip. Slot order: Convert, Restore, Backup, Reinstall/Install, Delete.
+        var convertApplicable = rowCaps.CanConvert && !isOrphan;
+        var restoreApplicable = RestoreActionPolicy.CanRestoreBackup(hasTexBackup, hasPmpBackup, isOrphan);
+        var backupApplicable = !isOrphan && !anyBackup;
+        var reinstallApplicable = !isOrphan && hasPmpBackup && totalAll == 0;
         var canInstall = false;
         if (isOrphan && hasPmpBackup)
         {
@@ -574,14 +493,182 @@ public sealed partial class ConversionUI
             }
             catch (Exception ex) { _logger.LogError(ex, "Resolve install capability failed for {mod}", mod); canInstall = false; }
         }
-        if (isOrphan && hasPmpBackup)
+        var installApplicable = isOrphan && hasPmpBackup && canInstall;
+        var installSlotShown = isOrphan;
+        var deleteApplicable = anyBackup;
+
+        const float slotWidth = ActionSlotWidth;
+        var slotBlockWidth = ActionSlotCount * slotWidth + (ActionSlotCount - 1f) * ActionSlotGap;
+        var actionContentWidth = FixedActionColumnWidth;
+        var slotStartOffset = MathF.Max(0f, actionContentWidth - slotBlockWidth);
+        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + slotStartOffset);
+        var slotRendered = false;
+        void BeginSlot()
         {
-            PushButtonColors(ShrinkUColors.Accent, ShrinkUColors.AccentHovered, ShrinkUColors.AccentActive, ShrinkUColors.ButtonTextOnAccent);
-            using (var _d = ImRaii.Disabled(ActionsDisabled() || !canInstall))
-            ImGui.PushFont(UiBuilder.IconFont);
-            var installClicked = ImGui.Button($"{FontAwesomeIcon.Download.ToIconString()}##install-{mod}", new Vector2(24, 0));
-            ImGui.PopFont();
-            if (installClicked)
+            if (slotRendered) ImGui.SameLine(0f, ActionSlotGap);
+            slotRendered = true;
+        }
+
+        // Slot 1: Convert
+        BeginSlot();
+        using (var _dConvert = ImRaii.Disabled(ActionsDisabled() || !convertApplicable || excluded))
+        {
+            var convertClicked = DrawGlowActionButton($"##convert-{mod}", FontAwesomeIcon.Compress, slotWidth, ShrinkUColors.ConvertButton, convertApplicable && !excluded && !ActionsDisabled());
+            if (convertClicked && convertApplicable && !excluded)
+            {
+                List<string>? allFilesForMod = null;
+                if (_scannedByMod.TryGetValue(mod, out var all) && all != null && all.Count > 0)
+                    allFilesForMod = all;
+                ResetConversionProgress();
+                ResetRestoreProgress();
+                _ = Task.Run(async () =>
+                {
+                    var all = allFilesForMod;
+                    if (all == null || all.Count == 0)
+                    {
+                        try
+                        {
+                            var scanned = await _conversionService.GetModTextureFilesAsync(mod).ConfigureAwait(false);
+                            all = scanned ?? new List<string>();
+                            _uiThreadActions.Enqueue(() => { _scannedByMod[mod] = all; _needsUIRefresh = true; });
+                        }
+                        catch (Exception ex) { _logger.LogError(ex, "GetModTextureFilesAsync failed for {mod}", mod); }
+                    }
+                    var toConvert = BuildToConvert(all ?? new List<string>());
+                    await _conversionService.StartConversionAsync(toConvert).ConfigureAwait(false);
+                });
+            }
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ShowTooltip(!convertApplicable
+                ? (!modBenefit ? "Conversion not applicable: the inventory proves BC7 would not benefit these textures." : isOrphan ? "Conversion not applicable for orphaned backup entries." : "Nothing to convert right now.")
+                : excluded ? "Mod excluded in settings."
+                : ActionsDisabled() ? "Processing in progress."
+                : "Convert: compress the uncompressed textures of this mod to BC7.");
+
+        // Slot 2: Restore
+        BeginSlot();
+        var restorePopupTextColor = ImGui.GetStyle().Colors[(int)ImGuiCol.Text];
+        var restoreDisabledByAuto = autoMode && !isOrphan;
+        using (var _dRestore = ImRaii.Disabled(ActionsDisabled() || !restoreApplicable || excluded || restoreDisabledByAuto))
+        {
+            var restoreClicked = DrawGlowActionButton($"##restore-{mod}", FontAwesomeIcon.Undo, slotWidth, ShrinkUColors.RestoreButton, restoreApplicable && !excluded && !ActionsDisabled());
+            if (restoreClicked && restoreApplicable && !excluded && !restoreDisabledByAuto)
+            {
+                var hasPmpForClick = GetOrQueryModPmp(mod);
+                if (hasPmpForClick)
+                    ImGui.OpenPopup($"restorectx-{mod}");
+                else
+                    StartLatestTextureRestoreForMod(mod, "restore-flat", "RedrawPlayer after restore failed");
+            }
+        }
+        var restoreEnabledTooltip = hasPmpBackup
+            ? hasTexBackup
+                ? "Restore: choose texture restoration or full mod PMP restoration."
+                : "Restore: open full mod PMP restoration options."
+            : "Restore: bring back the uncompressed original files of this mod.";
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ShowTooltip(!restoreApplicable
+                ? (!anyBackup ? "Restore not applicable: no backup exists for this mod." : "Restore not applicable for orphaned backup entries - use install instead.")
+                : excluded ? "Mod excluded in settings."
+                : restoreDisabledByAuto ? "Automatic mode: restore disabled for installed mods."
+                : ActionsDisabled() ? "Processing in progress."
+                : restoreEnabledTooltip);
+        if (restoreApplicable && ImGui.BeginPopup($"restorectx-{mod}"))
+        {
+            using var _popupText = ImRaii.PushColor(ImGuiCol.Text, restorePopupTextColor);
+            var hasTexBk = GetOrQueryModTextureBackup(mod);
+            using (var _d2 = ImRaii.Disabled(!hasTexBk))
+            {
+                if (ImGui.MenuItem("Restore textures"))
+                    StartLatestTextureRestoreForMod(mod, "restore-flat-context", "RedrawPlayer after flat restore failed");
+            }
+            if (ImGui.MenuItem("Restore PMP"))
+                TryStartPmpRestoreNewest(mod, "pmp-restore-flat-context-newest", false, true, false, false, true);
+            ImGui.EndPopup();
+        }
+
+        // Slot 3: Backup
+        BeginSlot();
+        using (var _dBackup = ImRaii.Disabled(ActionsDisabled() || !backupApplicable))
+        {
+            var backupClicked = DrawGlowActionButton($"##backup-{mod}", FontAwesomeIcon.Save, slotWidth, ShrinkUColors.Accent, backupApplicable && !excluded && !ActionsDisabled());
+            if (backupClicked && backupApplicable)
+            {
+                _running = true;
+                ResetBothProgress();
+                SetStatus($"Creating full mod backup (PMP) for {mod}");
+                var progress = new Progress<(string,int,int)>(e => { _currentTexture = e.Item1; _backupIndex = e.Item2; _backupTotal = e.Item3; });
+                _ = _backupService.CreateFullModBackupAsync(mod, progress, CancellationToken.None)
+                    .ContinueWith(t =>
+                    {
+                        var success = t.Status == TaskStatus.RanToCompletion && t.Result;
+                        _uiThreadActions.Enqueue(() => { SetStatus(success ? $"Backup completed for {mod}" : $"Backup failed for {mod}"); });
+                        try { RefreshModState(mod, "manual-pmp-backup-button"); }
+                        catch (Exception ex) { _logger.LogError(ex, "RefreshModState after manual PMP backup failed for {mod}", mod); }
+                        _ = _backupService.ComputeSavingsForModAsync(mod).ContinueWith(ps =>
+                        {
+                            if (ps.Status == TaskStatus.RanToCompletion)
+                            {
+                                try { _cachedPerModSavings[mod] = ps.Result; } catch { }
+                                _uiThreadActions.Enqueue(() => { _perModSavingsRevision++; _footerTotalsDirty = true; _needsUIRefresh = true; });
+                            }
+                        }, TaskScheduler.Default);
+                        _ = _backupService.HasBackupForModAsync(mod).ContinueWith(async bt =>
+                        {
+                            if (bt.Status == TaskStatus.RanToCompletion)
+                            {
+                                bool any = bt.Result;
+                                try
+                                {
+                                    var hasPmp = await _backupService.HasPmpBackupForModAsync(mod).ConfigureAwait(false);
+                                    any = any || hasPmp;
+                                }
+                                catch (Exception ex) { _logger.LogError(ex, "HasPmpBackup check failed for {mod}", mod); }
+                                _cacheService.SetModHasBackup(mod, any);
+                                _modsWithPmpCache[mod] = true;
+                            }
+                        }, TaskScheduler.Default).Unwrap().ContinueWith(t => { if (t.IsFaulted) _logger.LogError(t.Exception, "HasBackupForModAsync continuation failed for {mod}", mod); }, TaskScheduler.Default);
+                        _uiThreadActions.Enqueue(() => { _running = false; ResetBothProgress(); });
+                    }, TaskScheduler.Default);
+            }
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ShowTooltip(!backupApplicable
+                ? (anyBackup ? "Backup not applicable: a backup already exists for this mod." : "Backup not applicable for orphaned entries.")
+                : ActionsDisabled() ? "Processing in progress."
+                : !modBenefit ? "Create a full mod backup (PMP). Conversion is not offered: the inventory proves these textures would not benefit from BC7."
+                : "Create a full mod backup (PMP).");
+
+        // Slot 4: Reinstall/Install
+        BeginSlot();
+        var slot4Applicable = reinstallApplicable || installApplicable;
+        using (var _dSlot4 = ImRaii.Disabled(ActionsDisabled() || !slot4Applicable))
+        {
+            var slot4Accent = installSlotShown ? ShrinkUColors.Accent : ShrinkUColors.ReinstallButton;
+            var slot4Clicked = DrawGlowActionButton($"##{(installSlotShown ? "install" : "reinstall")}-{mod}", FontAwesomeIcon.Download, slotWidth, slot4Accent, slot4Applicable && !ActionsDisabled());
+            if (slot4Clicked && reinstallApplicable)
+            {
+                _running = true;
+                ResetBothProgress();
+                var progress = new Progress<(string, int, int)>(e => { _currentTexture = e.Item1; _backupIndex = e.Item2; _backupTotal = e.Item3; });
+                _ = _backupService.ReinstallModFromLatestPmpAsync(mod, progress, CancellationToken.None)
+                    .ContinueWith(t =>
+                    {
+                        var success = t.Status == TaskStatus.RanToCompletion && t.Result;
+                        _uiThreadActions.Enqueue(() =>
+                        {
+                            SetStatus(success ? $"Reinstall completed for {mod}" : $"Reinstall failed for {mod}");
+                            _disableActionsUntilUtc = DateTime.UtcNow.AddSeconds(2);
+                            _needsUIRefresh = true;
+                            ClearModCaches(mod);
+                            RefreshModState(mod, "reinstall-completed-flat");
+                        });
+                        ResetBothProgress();
+                        _uiThreadActions.Enqueue(() => { _running = false; });
+                    }, TaskScheduler.Default);
+            }
+            else if (slot4Clicked && installApplicable)
             {
                 _running = true;
                 ResetBothProgress();
@@ -634,14 +721,38 @@ public sealed partial class ConversionUI
                         _uiThreadActions.Enqueue(() => { _running = false; _needsUIRefresh = true; });
                     }, TaskScheduler.Default);
             }
-            ShowTooltip("Install mod from PMP backup if Penumbra removed it.");
-            PopButtonColors();
         }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ShowTooltip(!slot4Applicable
+                ? (installSlotShown ? "Install not applicable: no installable PMP backup found." : "Reinstall not applicable: only available for mods without convertible textures that hold a PMP backup.")
+                : ActionsDisabled() ? "Processing in progress."
+                : installSlotShown ? "Install mod from PMP backup if Penumbra removed it."
+                : "Reinstall mod from PMP backup.");
+
+        // Slot 5: Delete
+        BeginSlot();
+        using (var _dDelete = ImRaii.Disabled(ActionsDisabled() || !deleteApplicable))
+        {
+            if (DrawGlowActionButton($"##delete-icon-{mod}", FontAwesomeIcon.Trash, slotWidth, new Vector4(0.90f, 0.55f, 0.55f, 1f), deleteApplicable && !ActionsDisabled()))
+            {
+                if (deleteApplicable)
+                {
+                    if (ImGui.GetIO().KeyCtrl)
+                        TryDeleteModEntryAndBackups(mod, "delete-entry-ctrl");
+                    else
+                        SetStatus("Hold CTRL while clicking delete to remove entry and backups.");
+                }
+            }
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ShowTooltip(!deleteApplicable
+                ? "Delete not applicable: no backups exist for this mod."
+                : ActionsDisabled() ? "Processing in progress."
+                : "Hold CTRL and click to delete entry and backups.");
 
         var clickedInModCell = ImGui.IsMouseClicked(ImGuiMouseButton.Left) && hoveredModCell;
         if (modHeaderClicked || clickedInModCell)
             HandleModRowClickSelection(mod, disableCheckbox, visibleByMod);
 
-        // No backup creation button for non-convertible mods without backups
     }
 }

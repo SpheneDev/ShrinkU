@@ -70,7 +70,7 @@ public sealed class PenumbraIpc : IDisposable
     private readonly IDisposable? _subPostEnabledDraw;
     private CancellationTokenSource? _pathWatchCts;
     private Task? _pathWatchTask;
-    private Dictionary<string, string> _lastPaths = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, string> _lastPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     private readonly object _modSettingLogLock = new();
     private CancellationTokenSource? _modSettingLogDebounceCts;
     private int _modSettingLogBurstCount = 0;
@@ -635,6 +635,20 @@ public sealed class PenumbraIpc : IDisposable
         });
     }
 
+    private readonly object _uiExclusionLock = new();
+    private Dictionary<string, Helpers.UiExclusionInfo> _uiExclusionByMod = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Per-mod counts of scan-excluded textures (ui/ + common/font/ redirected files and
+    /// redirection-less orphans) from the latest grouped scan - the conversion UI surfaces these
+    /// in tooltips so users see why their visible texture count is lower than the file count.</summary>
+    public Helpers.UiExclusionInfo? GetUiExclusionInfo(string modLeaf)
+    {
+        lock (_uiExclusionLock)
+        {
+            return _uiExclusionByMod.TryGetValue(modLeaf, out var info) ? info : null;
+        }
+    }
+
     public Task<Dictionary<string, List<string>>> ScanModTexturesGroupedAsync()
     {
         var modDir = ModDirectory;
@@ -663,12 +677,13 @@ public sealed class PenumbraIpc : IDisposable
                 var start = DateTime.UtcNow;
                 var result = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
                 int fileCount = 0;
+                var exclusionInfo = new Dictionary<string, Helpers.UiExclusionInfo>(StringComparer.OrdinalIgnoreCase);
                 try
                 {
                     var modDirs = GetModDirectoryKeysForScan();
                     if (modDirs.Count > 0)
                     {
-                        fileCount = ScanFilesPerModDirectory(root, modDirs, result);
+                        fileCount = ScanFilesPerModDirectory(root, modDirs, result, exclusionInfo);
                     }
                     else
                     {
@@ -690,6 +705,10 @@ public sealed class PenumbraIpc : IDisposable
                     _groupedScanCacheUtc = DateTime.UtcNow;
                     _groupedScanCacheRoot = root;
                     _groupedScanInFlight = null;
+                    lock (_uiExclusionLock)
+                    {
+                        _uiExclusionByMod = new Dictionary<string, Helpers.UiExclusionInfo>(exclusionInfo, StringComparer.OrdinalIgnoreCase);
+                    }
                 }
                 return CloneGroupedScanCache(result);
             });
@@ -740,7 +759,7 @@ public sealed class PenumbraIpc : IDisposable
             || file.EndsWith(".dds", StringComparison.OrdinalIgnoreCase);
     }
 
-    private int ScanFilesPerModDirectory(string root, List<string> modDirs, Dictionary<string, List<string>> result)
+    private int ScanFilesPerModDirectory(string root, List<string> modDirs, Dictionary<string, List<string>> result, Dictionary<string, Helpers.UiExclusionInfo> exclusionInfo)
     {
         int fileCount = 0;
         int uiFilteredFiles = 0;
@@ -784,57 +803,22 @@ public sealed class PenumbraIpc : IDisposable
                 list.Add(file);
                 fileCount++;
             }
+            // Mods that were enumerated but ended up with zero convertible textures still
+            // record their (empty) entry: downstream display must read 0 convertible files
+            // instead of falling back to backup-state totals that count filtered files.
+            if (!result.ContainsKey(leaf))
+                result[leaf] = new List<string>();
             if (modUiFiltered > 0 || modOrphanFiltered > 0)
             {
                 uiAffectedMods++;
                 uiFilteredFiles += modUiFiltered;
                 orphanFilteredFiles += modOrphanFiltered;
+                exclusionInfo[leaf] = new Helpers.UiExclusionInfo { UiFilteredCount = modUiFiltered, OrphanFilteredCount = modOrphanFiltered };
             }
-            if (leaf.IndexOf("frost", StringComparison.OrdinalIgnoreCase) >= 0)
-                LogUiFilterModDetail(absDir, leaf, redirections);
         }
         if (uiFilteredFiles > 0 || orphanFilteredFiles > 0)
             try { _logger.LogDebug("UiFilter diag: filtered {files} ui/ game-path + {orphans} orphan textures across {mods} mods (scan-level exclusion)", uiFilteredFiles, orphanFilteredFiles, uiAffectedMods); } catch { }
         return fileCount;
-    }
-
-    private void LogUiFilterModDetail(string absDir, string leaf, IReadOnlyDictionary<string, string> redirections)
-    {
-        try
-        {
-            var byJson = 0;
-            var byShape = 0;
-            var passed = new List<string>();
-            var uiSamples = new List<string>();
-            foreach (var file in Directory.EnumerateFiles(absDir, "*.*", SearchOption.AllDirectories))
-            {
-                if (!IsTextureFilePath(file))
-                    continue;
-                var rel = Helpers.UiTextureFilterMath.NormalizeLocalPath(Path.GetRelativePath(absDir, file));
-                redirections.TryGetValue(rel, out var gamePath);
-                if (Helpers.UiTextureFilterMath.ShouldExcludeFile(rel, redirections))
-                {
-                    if (gamePath != null) byJson++; else byShape++;
-                    if (uiSamples.Count < 6)
-                        uiSamples.Add(rel + " -> " + (gamePath ?? "(unmapped)"));
-                    continue;
-                }
-                passed.Add(rel + " -> " + (gamePath ?? "(no redirection)"));
-            }
-            _logger.LogDebug("UiFilter frost-detail: mod={mod} redirections={redir} uiByJson={byJson} uiByShape={byShape} nonUi={nonUi}",
-                leaf, redirections.Count, byJson, byShape, passed.Count);
-            foreach (var sample in uiSamples)
-                _logger.LogDebug("UiFilter frost-ui-sample: {sample}", sample);
-            var cap = Math.Min(passed.Count, 80);
-            for (var i = 0; i < cap; i++)
-                _logger.LogDebug("UiFilter frost-nonui: {file}", passed[i]);
-            if (passed.Count > cap)
-                _logger.LogDebug("UiFilter frost-nonui: ... +{more} more", passed.Count - cap);
-        }
-        catch (Exception ex)
-        {
-            try { _logger.LogDebug("UiFilter frost-detail failed: {err}", ex.Message); } catch { }
-        }
     }
 
     private static int ScanFilesByFirstSegmentFallback(string root, Dictionary<string, List<string>> result)

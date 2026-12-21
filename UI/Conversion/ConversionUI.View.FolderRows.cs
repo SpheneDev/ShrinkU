@@ -16,6 +16,26 @@ public sealed partial class ConversionUI
         ImGui.TableSetColumnIndex(0);
         var folderCellMin = ImGui.GetCursorScreenPos();
         var folderCellWidth = ImGui.GetColumnWidth();
+
+        // Distinct rounded frame spanning the full row width: folder rows must be
+        // recognizable as containers even when scanning the right side of the table.
+        // Drawn first so all row content renders on top; exactly row-height tall.
+        var frameCellPadX = ImGui.GetStyle().CellPadding.X;
+        var frameCellPadY = ImGui.GetStyle().CellPadding.Y;
+        var frameMin = new Vector2(folderCellMin.X - frameCellPadX + 1f + row.Depth * 16f, folderCellMin.Y - frameCellPadY + 1f);
+        var frameMaxX = GetTableScrollbarLaneMinX() - FolderRowScrollbarLaneGap;
+        var frameMax = new Vector2(frameMaxX, frameMin.Y + GetFlatRowVisualHeight() - 2f);
+        // Table cells clip draw output at the column edge - escape that clip or the frame
+        // could never span past the first column. Clip explicitly to the visible scroll
+        // region instead: correct edge clipping while scrolling, no column clipping.
+        var frameDrawList = ImGui.GetWindowDrawList();
+        frameDrawList.PushClipRectFullScreen();
+        frameDrawList.PushClipRect(_tableVisibleClipMin, _tableVisibleClipMax, false);
+        frameDrawList.AddRectFilled(frameMin, frameMax, ImGui.GetColorU32(new Vector4(0.45f, 0.55f, 0.85f, 0.10f)), 4f);
+        frameDrawList.AddRect(frameMin, frameMax, ImGui.GetColorU32(new Vector4(0.55f, 0.65f, 0.95f, 0.35f)), 4f, ImDrawFlags.None, 1f);
+        frameDrawList.PopClipRect();
+        frameDrawList.PopClipRect();
+
         ImGui.SetCursorPosX(ImGui.GetCursorPosX() + row.Depth * 16f);
         var catDefaultOpen = _filterPenumbraUsedOnly || _expandedFolders.Contains(fullPath);
         ImGui.SetNextItemOpen(catDefaultOpen, ImGuiCond.Always);
@@ -24,7 +44,7 @@ public sealed partial class ConversionUI
         ImGui.PushStyleColor(ImGuiCol.HeaderActive, Vector4.Zero);
         var catOpen = ImGui.TreeNodeEx($"##cat-{fullPath}", ImGuiTreeNodeFlags.SpanFullWidth | ImGuiTreeNodeFlags.FramePadding | ImGuiTreeNodeFlags.NoTreePushOnOpen);
         ImGui.PopStyleColor(3);
-        var rowHeight = FixedFlatRowHeight;
+        var rowHeight = GetFlatRowVisualHeight();
         var cellPaddingY = ImGui.GetStyle().CellPadding.Y;
         var folderHoverMin = new Vector2(folderCellMin.X, folderCellMin.Y - cellPaddingY);
         var folderHoverMax = new Vector2(folderCellMin.X + folderCellWidth, folderCellMin.Y - cellPaddingY + rowHeight);
@@ -48,8 +68,18 @@ public sealed partial class ConversionUI
         ImGui.PopFont();
         ImGui.SameLine();
         if (!_folderCountsCache.TryGetValue(fullPath, out var cvals))
-            cvals = (0, 0, 0, 0);
+            cvals = (0, 0, 0, 0, 0);
         ImGui.TextColored(folderColor, $"{child.Name} (mods {cvals.modsConverted}/{cvals.modsTotal}, textures {cvals.texturesConverted}/{cvals.texturesTotal})");
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.BeginTooltip();
+            ImGui.TextUnformatted($"mods: {cvals.modsConverted} of {cvals.modsTotal} done (all convertible textures BC7, or nothing convertible)");
+            ImGui.TextUnformatted($"textures: {cvals.texturesConverted} of {cvals.texturesTotal} converted to BC7 (live header truth)");
+            ImGui.TextUnformatted($"backups: {cvals.modsBackedUp} of {cvals.modsTotal} mods have a backup");
+            if (_filterPenumbraUsedOnly)
+                ImGui.TextUnformatted("Penumbra Used Only active: counts cover in-use textures only");
+            ImGui.EndTooltip();
+        }
 
         ImGui.TableSetColumnIndex(2);
         var fSig = string.Concat(_flatRowsSig, "|", _perModSavingsRevision.ToString());
@@ -109,17 +139,28 @@ public sealed partial class ConversionUI
         var folderMods = CollectModsRecursive(child)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
+        // Slots 1-4 are spacing dummies so the trash icon lands in the same fixed
+        // slot-5 position as the mod-row delete buttons below it. The same right-align
+        // offset the mod rows apply must be mirrored here or the vertical alignment breaks.
+        var folderSlotBlockWidth = ActionSlotCount * ActionSlotWidth + (ActionSlotCount - 1f) * ActionSlotGap;
+        var folderActionContentWidth = FixedActionColumnWidth;
+        var folderSlotStartOffset = MathF.Max(0f, folderActionContentWidth - folderSlotBlockWidth);
+        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + folderSlotStartOffset);
+        for (var slotSpacer = 0; slotSpacer < ActionSlotCount - 1; slotSpacer++)
+        {
+            if (slotSpacer > 0) ImGui.SameLine(0f, ActionSlotGap);
+            ImGui.Dummy(new Vector2(ActionSlotWidth, 1f));
+        }
+        ImGui.SameLine(0f, ActionSlotGap);
         using (var _dDeleteFolder = ImRaii.Disabled(ActionsDisabled() || folderMods.Count == 0))
         {
-            ImGui.PushFont(UiBuilder.IconFont);
-            if (ImGui.Button($"{FontAwesomeIcon.Trash.ToIconString()}##delete-folder-{fullPath}", new Vector2(24, 0)))
+            if (DrawGlowActionButton($"##delete-folder-{fullPath}", FontAwesomeIcon.Trash, ActionSlotWidth, new Vector4(0.90f, 0.55f, 0.55f, 1f), folderMods.Count > 0 && !ActionsDisabled()))
             {
                 if (ImGui.GetIO().KeyCtrl)
                     TryDeleteSelectedEntriesAndBackups(folderMods, "delete-folder-ctrl");
                 else
                     SetStatus("Hold CTRL while clicking folder trash to delete all mod entries in this folder.");
             }
-            ImGui.PopFont();
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
         {

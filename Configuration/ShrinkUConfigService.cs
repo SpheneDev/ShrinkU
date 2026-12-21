@@ -27,7 +27,6 @@ public sealed class ShrinkUConfigService : IDisposable
     private readonly object _jsonLock = new();
     private static string? _lastJson;
 
-    public event Action? OnExcludedTagsUpdated;
     public event Action? OnExcludedModsUpdated;
 
     public ShrinkUConfigService(IDalamudPluginInterface pi, ILogger logger)
@@ -89,7 +88,6 @@ public sealed class ShrinkUConfigService : IDisposable
         {
             _watcherFileHandler = null;
             _watcherRenamedHandler = null;
-            OnExcludedTagsUpdated = null;
             OnExcludedModsUpdated = null;
         }
     }
@@ -100,18 +98,6 @@ public sealed class ShrinkUConfigService : IDisposable
 
         try
         {
-            // Ensure ExcludedModTags are normalized and distinct before persisting
-            try
-            {
-                var tags = _current.ExcludedModTags ?? new List<string>();
-                _current.ExcludedModTags = tags
-                    .Select(NormalizeTag)
-                    .Where(s => s.Length > 0)
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToList();
-            }
-            catch { }
-
             var cfgRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "XIVLauncher", "pluginConfigs");
             if (!string.IsNullOrWhiteSpace(cfgRoot))
             {
@@ -132,21 +118,6 @@ public sealed class ShrinkUConfigService : IDisposable
             {
                 // No ConfigDirectory available; skip API save to avoid creating Sphene.json
             }
-        }
-        catch
-        {
-            // Swallow to avoid noisy logs
-        }
-    }
-
-    // Update excluded tags, persist immediately, and notify listeners
-    public void UpdateExcludedTags(List<string> tags)
-    {
-        try
-        {
-            _current.ExcludedModTags = tags ?? new List<string>();
-            Save();
-            try { OnExcludedTagsUpdated?.Invoke(); } catch { }
         }
         catch
         {
@@ -193,17 +164,6 @@ public sealed class ShrinkUConfigService : IDisposable
                 }
                 catch { }
             }
-            // Normalize and deduplicate any existing tags to avoid repeated entries
-            try
-            {
-                var tags = _current.ExcludedModTags ?? new List<string>();
-                _current.ExcludedModTags = tags
-                    .Select(NormalizeTag)
-                    .Where(s => s.Length > 0)
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToList();
-            }
-            catch { }
             try
             {
                 var mods = _current.ExcludedMods ?? new HashSet<string>();
@@ -272,24 +232,16 @@ public sealed class ShrinkUConfigService : IDisposable
                 _lastExternalReloadUtc = now;
                 var cfgFile = JsonSerializer.Deserialize<ShrinkUConfig>(json);
                 if (cfgFile == null) return;
-                var prevTags = _current.ExcludedModTags ?? new List<string>();
                 var prevMods = _current.ExcludedMods ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 _current = cfgFile;
                 _lastJson = json;
-                var newTags = _current.ExcludedModTags ?? new List<string>();
                 var newMods = _current.ExcludedMods ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                bool tagsChanged = !prevTags.SequenceEqual(newTags, StringComparer.OrdinalIgnoreCase);
                 bool modsChanged = !prevMods.SetEquals(newMods);
                 if (modsChanged) { try { OnExcludedModsUpdated?.Invoke(); } catch { } }
-                if (tagsChanged) { try { OnExcludedTagsUpdated?.Invoke(); } catch { } }
                 _logger.LogDebug("ShrinkU configuration reloaded due to external change");
             }
         }
         catch { }
     }
 
-    private static string NormalizeTag(string tag)
-    {
-        return (tag ?? string.Empty).Trim();
-    }
 }

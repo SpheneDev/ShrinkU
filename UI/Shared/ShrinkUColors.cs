@@ -22,6 +22,7 @@ public static class ShrinkUColors
     public static readonly Vector4 ReinstallButtonActive = new(0.20f, 0.58f, 0.85f, 1f);
     public static readonly Vector4 ButtonTextOnAccent = new(0.10f, 0.10f, 0.15f, 1f);
     public static readonly Vector4 TooltipText = new(1.00f, 1.00f, 1.00f, 1f);
+    public static readonly Vector4 ScrollbarLane = new(0.35f, 0.38f, 0.48f, 0.14f);
 
     // Utility helpers
     public static uint ToImGuiColor(Vector4 color) => ImGui.ColorConvertFloat4ToU32(color);

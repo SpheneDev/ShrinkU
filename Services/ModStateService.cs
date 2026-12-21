@@ -66,7 +66,10 @@ public sealed class ModStateService
         _logger = logger;
         _config = config;
         _debug = debugTrace;
-        _useSqliteStorage = _config.Current.ModStateStorageMode == ModStateStorageMode.SqliteDatabase;
+        // SQLite is the only mod state backend - the JSON/SQLite selector and migration
+        // tooling were removed (owner decision); the legacy JSON read paths below stay
+        // as inert fallback code but are never selected.
+        _useSqliteStorage = true;
         _sqlitePath = Path.Combine(_config.GetPluginDataDirectory(), "ShrinkU.mod_state.db");
         if (_useSqliteStorage)
         {
@@ -79,6 +82,52 @@ public sealed class ModStateService
             }
         }
         try { Load(); } catch (Exception ex) { try { _logger.LogError(ex, "Failed to initialize mod state"); } catch { } }
+        ScheduleLegacyJsonStateCleanup();
+    }
+
+    // TODO(remove-after-release): transitional one-time cleanup of the legacy JSON state
+    // artifacts (mod_state.json*, mod_state/ detail folder inside the backup directory).
+    // SQLite is the only backend now, so these files are dead weight - but they also served
+    // as the fresh-install bootstrap source, so deletion only fires when the SQLite state
+    // is proven populated. Remove this mechanism entirely at the next full update after
+    // the Sphene release, when all installations have long migrated (owner decision).
+    private void ScheduleLegacyJsonStateCleanup()
+    {
+        try
+        {
+            if (!_useSqliteStorage)
+                return;
+            int entryCount;
+            lock (_lock) { entryCount = _state.Count; }
+            if (entryCount <= 0)
+                return;
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    var root = _config.Current.BackupFolderPath;
+                    if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
+                        return;
+                    var deletedFiles = 0;
+                    foreach (var file in Directory.EnumerateFiles(root, "mod_state.json*", SearchOption.TopDirectoryOnly))
+                    {
+                        try { File.Delete(file); deletedFiles++; }
+                        catch (Exception ex) { try { _logger.LogDebug("Legacy state cleanup: could not delete {file}: {err}", file, ex.Message); } catch { } }
+                    }
+                    var detailDir = Path.Combine(root, "mod_state");
+                    var deletedDirs = 0;
+                    if (Directory.Exists(detailDir))
+                    {
+                        try { Directory.Delete(detailDir, true); deletedDirs = 1; }
+                        catch (Exception ex) { try { _logger.LogDebug("Legacy state cleanup: could not delete {dir}: {err}", detailDir, ex.Message); } catch { } }
+                    }
+                    if (deletedFiles > 0 || deletedDirs > 0)
+                        _logger.LogDebug("Legacy JSON state cleanup: removed {files} mod_state.json* files and {dirs} mod_state/ folder (SQLite backend active with {entries} entries)", deletedFiles, deletedDirs, entryCount);
+                }
+                catch { }
+            });
+        }
+        catch { }
     }
 
     private string GetPath()
@@ -134,139 +183,6 @@ public sealed class ModStateService
                 ForceFullSyncPending = _sqliteForceFullSync,
             };
         }
-    }
-
-    public Task<ModStateMigrationResult> MigrateJsonStateToSqliteAsync(IProgress<ModStateMigrationProgress>? progress = null, CancellationToken cancellationToken = default)
-    {
-        return Task.Run(() =>
-        {
-            var startedUtc = DateTime.UtcNow;
-            var sw = Stopwatch.StartNew();
-            var sourcePath = GetPath();
-            var detailDir = GetDetailDir();
-            var result = new ModStateMigrationResult
-            {
-                SourceJsonPath = sourcePath,
-                TargetSqlitePath = _sqlitePath,
-                StartedUtc = startedUtc,
-            };
-
-            if (!File.Exists(sourcePath))
-            {
-                result.Success = false;
-                result.Message = "Source JSON state file not found.";
-                result.FinishedUtc = DateTime.UtcNow;
-                result.Duration = sw.Elapsed;
-                return result;
-            }
-
-            try
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                progress?.Report(new ModStateMigrationProgress
-                {
-                    Stage = "Loading JSON state",
-                    TotalSteps = 1,
-                    CompletedSteps = 0,
-                });
-
-                var (entries, meta) = LoadJsonStateForMigration(sourcePath);
-                result.MigratedEntries = entries.Count;
-
-                progress?.Report(new ModStateMigrationProgress
-                {
-                    Stage = "Writing state snapshot to SQLite",
-                    TotalSteps = 1 + entries.Count,
-                    CompletedSteps = 1,
-                    MigratedEntries = entries.Count,
-                });
-
-                SaveSnapshotToSqlite(entries, meta);
-
-                var done = 1;
-                var total = 1 + entries.Count;
-                foreach (var mod in entries.Keys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase))
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    done++;
-
-                    var path = Path.Combine(detailDir, Sanitize(mod) + ".json");
-                    if (!File.Exists(path))
-                    {
-                        result.MissingDetailFiles++;
-                        progress?.Report(new ModStateMigrationProgress
-                        {
-                            Stage = $"Scanning details ({mod})",
-                            TotalSteps = total,
-                            CompletedSteps = done,
-                            MigratedEntries = result.MigratedEntries,
-                            MigratedDetailFiles = result.MigratedDetailFiles,
-                            MissingDetailFiles = result.MissingDetailFiles,
-                        });
-                        continue;
-                    }
-
-                    try
-                    {
-                        var json = File.ReadAllText(path);
-                        if (!string.IsNullOrWhiteSpace(json))
-                        {
-                            WriteDetailToSqlite(mod, json);
-                            result.MigratedDetailFiles++;
-                        }
-                    }
-                    catch
-                    {
-                        result.DetailReadErrors++;
-                    }
-
-                    progress?.Report(new ModStateMigrationProgress
-                    {
-                        Stage = $"Migrating details ({mod})",
-                        TotalSteps = total,
-                        CompletedSteps = done,
-                        MigratedEntries = result.MigratedEntries,
-                        MigratedDetailFiles = result.MigratedDetailFiles,
-                        MissingDetailFiles = result.MissingDetailFiles,
-                        DetailReadErrors = result.DetailReadErrors,
-                    });
-                }
-
-                result.Success = true;
-                result.Message = "Migration completed.";
-            }
-            catch (OperationCanceledException)
-            {
-                result.Success = false;
-                result.Message = "Migration canceled.";
-            }
-            catch (Exception ex)
-            {
-                result.Success = false;
-                result.Message = $"Migration failed: {ex.Message}";
-                try { _logger.LogError(ex, "JSON to SQLite migration failed"); } catch { }
-            }
-            finally
-            {
-                sw.Stop();
-                result.FinishedUtc = DateTime.UtcNow;
-                result.Duration = sw.Elapsed;
-                progress?.Report(new ModStateMigrationProgress
-                {
-                    Stage = result.Success ? "Completed" : "Failed",
-                    TotalSteps = 1,
-                    CompletedSteps = 1,
-                    MigratedEntries = result.MigratedEntries,
-                    MigratedDetailFiles = result.MigratedDetailFiles,
-                    MissingDetailFiles = result.MissingDetailFiles,
-                    DetailReadErrors = result.DetailReadErrors,
-                    IsCompleted = true,
-                    IsSuccess = result.Success,
-                });
-            }
-
-            return result;
-        }, cancellationToken);
     }
 
     public bool ReloadIfChanged()
@@ -543,6 +459,27 @@ public sealed class ModStateService
             e.LastUpdatedUtc = DateTime.UtcNow;
             MarkSqliteEntryDirtyInternal(mod);
             _lastSaveReason = nameof(UpdateOriginalBytesFromRestore);
+            _lastChangedMod = mod;
+            ScheduleSave();
+            if (!_batching)
+                try { OnEntryChanged?.Invoke(mod); } catch { }
+        }
+    }
+
+    public void ClearSizeMeasurements(string mod)
+    {
+        lock (_lock)
+        {
+            var e = Get(mod);
+            if (e.OriginalBytes == 0 && e.CurrentBytes == 0 && e.ComparedFiles == 0 && e.BytesSaved == 0)
+                return;
+            e.OriginalBytes = 0;
+            e.CurrentBytes = 0;
+            e.ComparedFiles = 0;
+            e.BytesSaved = 0;
+            e.LastUpdatedUtc = DateTime.UtcNow;
+            MarkSqliteEntryDirtyInternal(mod);
+            _lastSaveReason = nameof(ClearSizeMeasurements);
             _lastChangedMod = mod;
             ScheduleSave();
             if (!_batching)
@@ -2273,34 +2210,6 @@ public sealed class ModStateFile
 {
     public ModStateMeta Meta { get; set; } = new ModStateMeta();
     public Dictionary<string, ModStateEntry> Entries { get; set; } = new Dictionary<string, ModStateEntry>(StringComparer.OrdinalIgnoreCase);
-}
-
-public sealed class ModStateMigrationProgress
-{
-    public string Stage { get; set; } = string.Empty;
-    public int TotalSteps { get; set; } = 0;
-    public int CompletedSteps { get; set; } = 0;
-    public int MigratedEntries { get; set; } = 0;
-    public int MigratedDetailFiles { get; set; } = 0;
-    public int MissingDetailFiles { get; set; } = 0;
-    public int DetailReadErrors { get; set; } = 0;
-    public bool IsCompleted { get; set; } = false;
-    public bool IsSuccess { get; set; } = false;
-}
-
-public sealed class ModStateMigrationResult
-{
-    public bool Success { get; set; } = false;
-    public string Message { get; set; } = string.Empty;
-    public DateTime StartedUtc { get; set; } = DateTime.MinValue;
-    public DateTime FinishedUtc { get; set; } = DateTime.MinValue;
-    public TimeSpan Duration { get; set; } = TimeSpan.Zero;
-    public int MigratedEntries { get; set; } = 0;
-    public int MigratedDetailFiles { get; set; } = 0;
-    public int MissingDetailFiles { get; set; } = 0;
-    public int DetailReadErrors { get; set; } = 0;
-    public string SourceJsonPath { get; set; } = string.Empty;
-    public string TargetSqlitePath { get; set; } = string.Empty;
 }
 
 public sealed class ModStateStorageDebugStats

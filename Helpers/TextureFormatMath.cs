@@ -128,6 +128,18 @@ public static class TextureFormatMath
         return total;
     }
 
+    /// <summary>
+    /// Reconstructs the uncompressed VRAM footprint of a texture that is already compressed.
+    /// Conversion preserves dimensions and mip count, so the original chain shape is known;
+    /// the original pixel format is not - 32bpp RGBA8 is assumed, the dominant source format
+    /// for mod textures. Exact for 32bpp sources, an upper-bound estimate otherwise.
+    /// </summary>
+    public static long ComputeReconstructedUncompressedBytes(int width, int height, int mipCount)
+    {
+        var rgba8 = new FormatInfo("RGBA8", CompressionClass.Uncompressed, FormatKind.Uncompressed, 4);
+        return ComputeVramBytes(rgba8, width, height, mipCount);
+    }
+
     /// <summary>Mip count of a full chain for the given dimensions (capped at 13 like the game).</summary>
     public static int FullMipChainCount(int width, int height)
     {

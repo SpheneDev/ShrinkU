@@ -84,19 +84,8 @@ public sealed partial class ConversionUI
             _configService.Current.FilterPenumbraUsedOnly = _filterPenumbraUsedOnly;
             _configService.Save();
             RequestUiRefresh("used-only-toggle");
-            if (_filterPenumbraUsedOnly && _penumbraUsedFiles.Count == 0 && !_loadingPenumbraUsed)
-            {
-                _loadingPenumbraUsed = true;
-                _ = _conversionService.GetUsedModTexturePathsAsync().ContinueWith(t =>
-                {
-                    if (t.Status == TaskStatus.RanToCompletion && t.Result != null)
-                    {
-                        _penumbraUsedFiles = t.Result;
-                    }
-                    _loadingPenumbraUsed = false;
-                    RequestUiRefresh("used-only-toggle-loaded");
-                });
-            }
+            if (_filterPenumbraUsedOnly)
+                ReloadPenumbraUsedFiles("filter-toggled-on");
         }
 
         ImGui.SameLine();
@@ -327,7 +316,7 @@ public sealed partial class ConversionUI
                     : ((snap.TryGetValue(mod, out var eFiles) && eFiles != null && eFiles.TextureFiles != null && eFiles.TextureFiles.Count > 0)
                         ? eFiles.TextureFiles
                         : (_modStateService.ReadDetailTextures(mod) ?? new List<string>()));
-                if (IsModExcludedByTags(mod))
+                if (IsModConfigExcluded(mod))
                     continue;
                 var displayName = ResolveModDisplayName(mod);
                 var filtered = string.IsNullOrEmpty(_scanFilter)
@@ -534,7 +523,7 @@ public sealed partial class ConversionUI
                     : snapPopup2.Keys.ToList();
                 foreach (var mod in sourceKeys2)
                 {
-                    if (IsModExcludedByTags(mod)) continue;
+                    if (IsModConfigExcluded(mod)) continue;
                     var noTextures = false;
                     if (snapPopup2.TryGetValue(mod, out var ms) && ms != null)
                         noTextures = ms.TotalTextures <= 0;
@@ -614,17 +603,26 @@ public sealed partial class ConversionUI
 
         float availY = ImGui.GetContentRegionAvail().Y;
         float frameH = ImGui.GetFrameHeight();
-        float reserveH = (frameH * 2) + ImGui.GetStyle().ItemSpacing.Y * 6;
+        float reserveH = _measuredFooterHeight > 0f ? _measuredFooterHeight : (frameH * 2) + ImGui.GetStyle().ItemSpacing.Y * 6;
         float childH = MathF.Max(150f, availY - reserveH);
         ImGui.BeginChild("ScannedFilesTableRegion", new Vector2(0, childH), false, ImGuiWindowFlags.None);
+        _tableVisibleClipMin = ImGui.GetCursorScreenPos();
+        _tableVisibleClipMax = _tableVisibleClipMin + new Vector2(ImGui.GetContentRegionAvail().X, childH);
+
+        var scrollContentH = (_cachedTotalRows + 1) * FixedFlatRowHeight;
+        var scrollVisibleH = childH - frameH - 8f;
+        var vScrollExpected = scrollContentH > scrollVisibleH;
+        var actionColEffectiveWidth = FixedActionColumnWidth + (vScrollExpected ? 0f : ImGui.GetStyle().ScrollbarSize);
 
         var flags = ImGuiTableFlags.BordersOuter | ImGuiTableFlags.BordersV | ImGuiTableFlags.Resizable | ImGuiTableFlags.ScrollY | ImGuiTableFlags.RowBg;
-        if (ImGui.BeginTable("ScannedFilesTable", 4, flags))
+        ImGui.PushStyleColor(ImGuiCol.ScrollbarBg, ShrinkUColors.ScrollbarLane);
+        var scannedFilesTableBegun = ImGui.BeginTable("ScannedFilesTableV2", 4, flags);
+        if (scannedFilesTableBegun)
         {
             ImGui.TableSetupColumn("Mod", ImGuiTableColumnFlags.WidthStretch | ImGuiTableColumnFlags.NoResize);
             ImGui.TableSetupColumn("Compressed", ImGuiTableColumnFlags.WidthFixed | ImGuiTableColumnFlags.NoResize, _scannedCompressedColWidth);
             ImGui.TableSetupColumn("Uncompressed", ImGuiTableColumnFlags.WidthFixed | ImGuiTableColumnFlags.NoResize, _scannedSizeColWidth);
-            ImGui.TableSetupColumn("Action", ImGuiTableColumnFlags.WidthFixed, FixedActionColumnWidth);
+            ImGui.TableSetupColumn("Action", ImGuiTableColumnFlags.WidthFixed | ImGuiTableColumnFlags.NoResize, actionColEffectiveWidth);
             ImGui.TableSetupScrollFreeze(0, 1);
             ImGui.TableHeadersRow();
             _zebraRowIndex = 0;
@@ -632,7 +630,7 @@ public sealed partial class ConversionUI
             var expandedFoldersSig = string.Join(",", _expandedFolders.OrderBy(s => s, StringComparer.Ordinal));
             var expandedModsSig = string.Join(",", _expandedMods.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
             var inventorySig = _inventoryService?.Snapshot?.CreatedUtc.Ticks.ToString() ?? "0";
-            var sig = string.Concat(expandedFoldersSig, "|", expandedModsSig, "|", visibleByMod.Count.ToString(), "|", mods.Count.ToString(), "|", (_configService.Current.ShowModFilesInOverview ? "1" : "0"), "|", _scanFilter, "|", _filterPenumbraUsedOnly ? "1" : "0", "|", _filterNonConvertibleMods ? "1" : "0", "|", _filterInefficientMods ? "1" : "0", "|", _modPathsSig, "|", _orphanRevision.ToString(), "|", _vramPotentialViewActive ? "1" : "0", "|", inventorySig);
+            var sig = string.Concat(expandedFoldersSig, "|", expandedModsSig, "|", visibleByMod.Count.ToString(), "|", mods.Count.ToString(), "|", (_configService.Current.ShowModFilesInOverview ? "1" : "0"), "|", _scanFilter, "|", _filterPenumbraUsedOnly ? "1" : "0", "|", _filterNonConvertibleMods ? "1" : "0", "|", _filterInefficientMods ? "1" : "0", "|", _modPathsSig, "|", _orphanRevision.ToString(), "|", _vramPotentialViewActive ? "1" : "0", "|", inventorySig, "|", _penumbraUsedFilesRevision.ToString());
             if (!string.Equals(sig, _flatRowsSig, StringComparison.Ordinal))
             {
                 try { _logger.LogDebug("RowRebuild diag: potView={pot} mods={mods} visible={vis} scanned={scan} eyeFilter={eye} nonConvFilter={nc} orphans={orph}", _vramPotentialViewActive, mods.Count, visibleByMod.Count, _scannedByMod.Count, _filterPenumbraUsedOnly, _filterNonConvertibleMods, _orphaned.Count); } catch { }
@@ -690,8 +688,10 @@ public sealed partial class ConversionUI
                 }
                 clipper.End();
 
-            // Need a valid table row to query column widths without triggering ImGui assertions
-            ImGui.TableNextRow();
+            // Need a valid table row to query column widths without triggering ImGui assertions.
+            // It doubles as bottom slack: a full row of scrollable padding so the last real row
+            // can always scroll fully clear of the table bottom edge.
+            ImGui.TableNextRow(ImGuiTableRowFlags.None, FixedFlatRowHeight);
 
             ImGui.TableSetColumnIndex(0);
             var currentFileWidth = ImGui.GetColumnWidth();
@@ -717,8 +717,21 @@ public sealed partial class ConversionUI
 
             ImGui.EndTable();
         }
+        ImGui.PopStyleColor();
+        if (!vScrollExpected)
+        {
+            var laneDrawList = ImGui.GetWindowDrawList();
+            var laneMin = new Vector2(GetTableScrollbarLaneMinX(), _tableVisibleClipMin.Y + 1f);
+            var laneMax = new Vector2(_tableVisibleClipMax.X - TableScrollbarLaneBorderInset, _tableVisibleClipMax.Y - 1f);
+            laneDrawList.PushClipRectFullScreen();
+            laneDrawList.PushClipRect(_tableVisibleClipMin, _tableVisibleClipMax, false);
+            laneDrawList.AddRectFilled(laneMin, laneMax, ImGui.GetColorU32(ShrinkUColors.ScrollbarLane), 2f);
+            laneDrawList.PopClipRect();
+            laneDrawList.PopClipRect();
+        }
         ImGui.EndChild();
 
+        var footerBlockStartY = ImGui.GetCursorPosY();
         ImGui.Separator();
 
         bool showFiles = _configService.Current.ShowModFilesInOverview;
@@ -728,7 +741,8 @@ public sealed partial class ConversionUI
             if (visibleByMod.TryGetValue(m, out var files) && files != null && files.Count > 0)
                 visibleModsWithTextures++;
         }
-        var sigFooter = string.Concat(showFiles ? "1" : "0", "|", visibleModsWithTextures.ToString(), "|", visibleByMod.Count.ToString(), "|", _perModSavingsRevision.ToString(), "|", _scanFilter, "|", _filterPenumbraUsedOnly ? "1" : "0", "|", _filterNonConvertibleMods ? "1" : "0", "|", _filterInefficientMods ? "1" : "0");
+        var invFooterSig = _inventoryService?.Snapshot?.CreatedUtc.Ticks.ToString() ?? "0";
+        var sigFooter = string.Concat(showFiles ? "1" : "0", "|", visibleModsWithTextures.ToString(), "|", visibleByMod.Count.ToString(), "|", _perModSavingsRevision.ToString(), "|", _scanFilter, "|", _filterPenumbraUsedOnly ? "1" : "0", "|", _filterNonConvertibleMods ? "1" : "0", "|", _filterInefficientMods ? "1" : "0", "|", _filterPenumbraUsedOnly ? _penumbraUsedFilesRevision.ToString() : "0", "|", invFooterSig);
 
         if (_footerTotalsDirty || !string.Equals(sigFooter, _footerTotalsSignature, StringComparison.Ordinal))
         {
@@ -746,6 +760,11 @@ public sealed partial class ConversionUI
                 var totalAll = GetTotalTexturesForMod(m, files);
                 if (totalAll <= 0)
                     continue;
+                // Conversion-pointless mods (inventory-proven no BC7 benefit, nothing converted)
+                // contribute nothing to conversion totals - mirroring the blanked row columns.
+                // Under the used-only filter the columns carry VRAM-in-use truth and stay summed.
+                if (!_filterPenumbraUsedOnly && IsModConversionPointless(m))
+                    continue;
                 if (snap.TryGetValue(m, out var st) && st != null && st.OriginalBytes > 0)
                     modOrig = st.OriginalBytes;
                 else
@@ -761,6 +780,14 @@ public sealed partial class ConversionUI
                         modCur = stats.CurrentBytes;
                 }
 
+                if (_filterPenumbraUsedOnly)
+                {
+                    GetUsedOnlyVramSums(m, out var footOrigVram, out var footCurVram, out var footCovered);
+                    if (footCovered <= 0)
+                        continue;
+                    modOrig = footOrigVram;
+                    modCur = footCurVram;
+                }
                 if (modOrig > 0) totalUncompressedCalc += modOrig;
                 if (modCur > 0)
                 {
@@ -793,7 +820,11 @@ public sealed partial class ConversionUI
             var reduction = totalUncompressed > 0
                 ? MathF.Max(0f, (1f - (float)totalCompressed / totalUncompressed) * 100f)
                 : 0f;
-            ImGui.TextUnformatted($"Total saved ({reduction.ToString("0.00")}%)");
+            ImGui.TextUnformatted(savedBytes > 0
+                ? $"Total Saved VRAM: {FormatSize(savedBytes)} ({reduction.ToString("0.0")}%)"
+                : "Total Saved VRAM");
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("VRAM saved by compression across the visible rows: uncompressed minus BC7 size. Both uncompressed textures and BC7 occupy roughly their file size in GPU memory, so the difference approximates real VRAM savings. Only rows currently visible in the table are summed. Rows without compression benefit are excluded - they would inflate the uncompressed base without any achievable savings.");
             ImGui.TableSetColumnIndex(1);
             if (totalCompressed > 0)
             {
@@ -822,8 +853,8 @@ public sealed partial class ConversionUI
         bool hasOnlyRestorableMods = hasRestorableMods && !hasConvertableMods;
 
         
-        var selectedEmptyModsBtn = _selectedEmptyMods.Where(m => !IsModExcludedByTags(m)).ToList();
-        var modsWithSelectionsBtn = _selectedCountByMod.Where(kv => kv.Value > 0 && !IsModExcludedByTags(kv.Key)).Select(kv => kv.Key).ToList();
+        var selectedEmptyModsBtn = _selectedEmptyMods.Where(m => !IsModConfigExcluded(m)).ToList();
+        var modsWithSelectionsBtn = _selectedCountByMod.Where(kv => kv.Value > 0 && !IsModConfigExcluded(kv.Key)).Select(kv => kv.Key).ToList();
         var selectedModsAll = new HashSet<string>(modsWithSelectionsBtn, StringComparer.OrdinalIgnoreCase);
         foreach (var m in selectedEmptyModsBtn) selectedModsAll.Add(m);
         var convertibleSelectedMods = new List<string>();
@@ -1146,5 +1177,10 @@ public sealed partial class ConversionUI
             else
                 ImGui.SetTooltip("Hold CTRL and click to delete all selected entries with backups.");
         }
+
+        var footerBlockEndY = ImGui.GetCursorPosY();
+        var measured = footerBlockEndY - footerBlockStartY + ImGui.GetStyle().ItemSpacing.Y;
+        if (measured > 0f && MathF.Abs(measured - _measuredFooterHeight) > 0.5f)
+            _measuredFooterHeight = measured;
     }
 }

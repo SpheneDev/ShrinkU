@@ -28,12 +28,15 @@ public sealed class TextureBackupService
     public event Action<(int processed, int total, int etaSeconds)>? OnPopulateOriginalBytesProgress;
     public event Action<string>? BackupFolderPathChanged;
 
-    public TextureBackupService(ILogger logger, ShrinkUConfigService configService, PenumbraIpc penumbraIpc, ModStateService modStateService)
+    private readonly TextureInventoryService? _inventoryService;
+
+    public TextureBackupService(ILogger logger, ShrinkUConfigService configService, PenumbraIpc penumbraIpc, ModStateService modStateService, TextureInventoryService? inventoryService = null)
     {
         _logger = logger;
         _configService = configService;
         _penumbraIpc = penumbraIpc;
         _modStateService = modStateService;
+        _inventoryService = inventoryService;
         try
         {
             _penumbraIpc.ModPathChanged += OnPenumbraModPathChanged;
@@ -4155,7 +4158,16 @@ public sealed class TextureBackupService
 
             if (stats.OriginalBytes <= 0)
             {
-                stats.OriginalBytes = stats.CurrentBytes;
+                var diskProvenCompressed = false;
+                try
+                {
+                    var invSnap = _inventoryService?.Snapshot;
+                    if (invSnap != null && invSnap.ByMod.TryGetValue(modFolderName, out var invRow) && invRow != null && invRow.OptimalCompressedFiles > 0)
+                        diskProvenCompressed = true;
+                }
+                catch { }
+                if (!diskProvenCompressed)
+                    stats.OriginalBytes = stats.CurrentBytes;
             }
 
             try { _logger.LogTrace("[ShrinkU] Populate: ComputeSavings done mod={mod} original={orig} current={cur} comparedFiles={cmp}", modFolderName, stats.OriginalBytes, stats.CurrentBytes, stats.ComparedFiles); } catch { }

@@ -55,8 +55,8 @@ public sealed class Plugin : IDalamudPlugin
         _penumbraIpc.ConfigureGameInterop(framework, clientState, objectTable, condition);
         _debugTrace = new DebugTraceService(1000);
         _modStateService = new ModStateService(_logger, _configService, _debugTrace);
-        _backupService = new TextureBackupService(_logger, _configService, _penumbraIpc, _modStateService);
         _inventoryService = new TextureInventoryService(_logger, _penumbraIpc);
+        _backupService = new TextureBackupService(_logger, _configService, _penumbraIpc, _modStateService, _inventoryService);
         _conversionService = new TextureConversionService(_logger, _penumbraIpc, _backupService, _configService, _modStateService, _inventoryService);
         _penumbraFolderWatcher = new PenumbraFolderWatcherService(_logger, _penumbraIpc, _modStateService);
         _backupFolderWatcher = new BackupFolderWatcherService(_logger, _configService, _backupService);

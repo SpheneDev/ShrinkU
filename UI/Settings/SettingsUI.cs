@@ -26,8 +26,6 @@ public sealed class SettingsUI : Window
     private readonly Action? _openDebugUi;
 
     // Tag filtering input state (persisted via config on Apply)
-    private string _excludedTagsInput = string.Empty;
-    private List<string> _excludedTagsEditable = new();
     private volatile bool _orphanScanInFlight = false;
     private DateTime _lastOrphanScanUtc = DateTime.MinValue;
     private System.Threading.CancellationTokenSource? _orphanScanCts;
@@ -49,15 +47,6 @@ public sealed class SettingsUI : Window
             MinimumSize = new Vector2(520, 300),
             MaximumSize = new Vector2(1920, 1080),
         };
-
-        // Initialize excluded tags list from config; leave input empty for new additions only
-        var savedTags = _configService.Current.ExcludedModTags ?? new List<string>();
-        _excludedTagsInput = string.Empty;
-        _excludedTagsEditable = savedTags
-            .Select(NormalizeTag)
-            .Where(s => s.Length > 0)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
 
         try
         {
@@ -155,33 +144,6 @@ public sealed class SettingsUI : Window
                     ImGui.EndCombo();
                 }
                 UiTooltip.Show("Select how ShrinkU processes textures. When integrated with Sphene, only the Sphene-handled automatic mode is available.");
-
-                ImGui.Separator();
-                ImGui.TextColored(ShrinkUColors.Accent, "State Storage");
-                ImGui.Spacing();
-                var storageMode = _configService.Current.ModStateStorageMode;
-                var storageLabel = storageMode == ModStateStorageMode.SqliteDatabase ? "SQLite Database (plugin directory)" : "JSON State Files (backup cache)";
-                if (ImGui.BeginCombo("Mod state storage", storageLabel))
-                {
-                    if (ImGui.Selectable("JSON State Files (backup cache)", storageMode == ModStateStorageMode.JsonStateFiles))
-                    {
-                        _configService.Current.ModStateStorageMode = ModStateStorageMode.JsonStateFiles;
-                        _configService.Save();
-                    }
-
-                    if (ImGui.Selectable("SQLite Database (plugin directory)", storageMode == ModStateStorageMode.SqliteDatabase))
-                    {
-                        _configService.Current.ModStateStorageMode = ModStateStorageMode.SqliteDatabase;
-                        _configService.Save();
-                    }
-
-                    ImGui.EndCombo();
-                }
-                UiTooltip.Show("Switches the mod state backend. The selected mode is applied on next plugin start.");
-                ImGui.TextColored(ShrinkUColors.WarningLight, "Applies after restart.");
-                ImGui.TextWrapped("SQLite storage is currently a transition rollout. If you run into issues, switch back to JSON state files and restart.");
-                ImGui.Spacing();
-                DrawStateMigrationPanel();
 
                 ImGui.Separator();
                 ImGui.TextColored(ShrinkUColors.Accent, "Backups");
@@ -285,117 +247,6 @@ public sealed class SettingsUI : Window
             ImGui.EndTabItem();
         }
 
-            if (ImGui.BeginTabItem("Filters"))
-            {
-                ImGui.SetWindowFontScale(1.15f);
-                ImGui.TextColored(ShrinkUColors.Accent, "Filters");
-                ImGui.Dummy(new Vector2(0, 6f));
-                ImGui.SetWindowFontScale(1.0f);
-                ImGui.Text("Excluded tags:");
-                ImGui.SameLine();
-                ImGui.SetNextItemWidth(220f);
-                // Add tag on Enter and show it below in the list
-                var enterAdd = ImGui.InputTextWithHint("##excludedTagsAdd", "type tag and press Enter", ref _excludedTagsInput, 128, ImGuiInputTextFlags.EnterReturnsTrue);
-                UiTooltip.Show("Type a tag and press Enter to add it.");
-                if (enterAdd)
-                {
-                    var tag = NormalizeTag(_excludedTagsInput);
-                    if (tag.Length > 0 && !_excludedTagsEditable.Contains(tag, StringComparer.OrdinalIgnoreCase))
-                    {
-                        _excludedTagsEditable.Add(tag);
-                        // Persist immediately and notify listeners
-                        var tags = _excludedTagsEditable
-                            .Select(NormalizeTag)
-                            .Where(s => s.Length > 0)
-                            .Distinct(StringComparer.OrdinalIgnoreCase)
-                            .ToList();
-                        _configService.UpdateExcludedTags(tags);
-                    }
-                    _excludedTagsInput = string.Empty;
-                }
-
-                // Show current excluded tags as chips with a trailing X to remove, wrapping inside a framed field
-                ImGui.Spacing();
-                ImGui.Text("Current excluded:");
-                var fieldSize = new Vector2(-1, 100f);
-                ImGui.BeginChild("##ExcludedTagsField", fieldSize, true);
-                var style = ImGui.GetStyle();
-                var itemSpacingX = style.ItemSpacing.X;
-                var chipPaddingX = 6f;
-                var chipPaddingY = 4f;
-                var chipRounding = 4f;
-                var chipSpacingX = itemSpacingX;
-                for (int i = 0; i < _excludedTagsEditable.Count; i++)
-                {
-                    var tag = _excludedTagsEditable[i];
-                    // Measure chip
-                    var textSize = ImGui.CalcTextSize(tag);
-                    var iconSize = ImGui.CalcTextSize(FontAwesomeIcon.Times.ToIconString());
-                    var xButtonWidth = iconSize.X + 6f;
-                    var chipHeight = ImGui.GetTextLineHeight() + (chipPaddingY * 2f);
-                    var chipWidth = textSize.X + xButtonWidth + (chipPaddingX * 2f) + 2f;
-
-                    // Wrap to next line if not enough width
-                    var availX = ImGui.GetContentRegionAvail().X;
-                    if (chipWidth > availX && ImGui.GetCursorPosX() > 0f)
-                    {
-                        ImGui.NewLine();
-                    }
-
-                    var startLocal = ImGui.GetCursorPos();
-                    var startScreen = ImGui.GetCursorScreenPos();
-                    var endScreen = new Vector2(startScreen.X + chipWidth, startScreen.Y + chipHeight);
-
-                    // Draw chip background
-                    var drawList = ImGui.GetWindowDrawList();
-                    var bgCol = ImGui.GetColorU32(ImGuiCol.FrameBg);
-                    drawList.AddRectFilled(startScreen, endScreen, bgCol, chipRounding);
-                    var borderCol = ImGui.GetColorU32(ImGuiCol.Border);
-                    drawList.AddRect(startScreen, endScreen, borderCol, chipRounding);
-
-                    // Calculate vertical centering for both text and button
-                    var textHeight = ImGui.GetTextLineHeight();
-                    var verticalCenter = startLocal.Y + (chipHeight - textHeight) * 0.5f;
-
-                    // Draw tag text
-                    ImGui.SetCursorPos(new Vector2(startLocal.X + chipPaddingX, verticalCenter));
-                    ImGui.TextUnformatted(tag);
-
-                    // Draw remove X button inside the chip
-                    var xPosLocal = new Vector2(startLocal.X + chipWidth - chipPaddingX - (xButtonWidth), verticalCenter);
-                    ImGui.SetCursorPos(xPosLocal);
-                    
-                    ImGui.PushFont(UiBuilder.IconFont);
-                    ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(2f, 2f)); // Minimal button padding
-                    if (ImGui.SmallButton($"{FontAwesomeIcon.Times.ToIconString()}##remove-chip-{i}"))
-                    {
-                        ImGui.PopStyleVar(); 
-                        ImGui.PopFont();
-                        _excludedTagsEditable.RemoveAt(i);
-                        i--; // adjust index after removal
-                        // Persist immediately and notify listeners
-                        var tags = _excludedTagsEditable
-                            .Select(NormalizeTag)
-                            .Where(s => s.Length > 0)
-                            .Distinct(StringComparer.OrdinalIgnoreCase)
-                            .ToList();
-                        _configService.UpdateExcludedTags(tags);
-                        // After removal, continue to next chip position
-                        ImGui.SetCursorPos(new Vector2(startLocal.X + chipWidth + chipSpacingX, startLocal.Y));
-                        continue;
-                    }
-                    ImGui.PopStyleVar();
-                    ImGui.PopFont();
-
-                    // Advance cursor to next chip position
-                    ImGui.SetCursorPos(new Vector2(startLocal.X + chipWidth + chipSpacingX, startLocal.Y));
-                }
-                ImGui.EndChild();
-
-                // Apply button removed: changes are saved immediately on add/remove
-                ImGui.EndTabItem();
-            }
-
             if (ImGui.BeginTabItem("Debug"))
             {
                 ImGui.SetWindowFontScale(1.15f);
@@ -441,11 +292,6 @@ public sealed class SettingsUI : Window
 
             ImGui.EndTabBar();
         }
-    }
-
-    private static string NormalizeTag(string input)
-    {
-        return (input ?? string.Empty).Trim();
     }
 
     private void OpenFolderPicker()
@@ -517,6 +363,9 @@ public sealed class SettingsUI : Window
                 long zipBytes = 0;
                 int pmpCount = 0;
                 long pmpBytes = 0;
+                int skippedOther = 0;
+                var skippedSamples = new List<string>();
+                var topDirs = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
                 try
                 {
                     foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
@@ -526,17 +375,43 @@ public sealed class SettingsUI : Window
                         long len = 0;
                         try { len = new FileInfo(file).Length; }
                         catch { len = 0; }
-                        if (name.StartsWith("backup_", StringComparison.OrdinalIgnoreCase) && name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
-                        {
-                            zipCount++;
-                            zipBytes += len;
-                        }
-                        else if (name.StartsWith("mod_backup_", StringComparison.OrdinalIgnoreCase) && name.EndsWith(".pmp", StringComparison.OrdinalIgnoreCase))
+                        // Current backups are content-addressed (<sha1>.pmp / hash zips) - the
+                        // legacy mod_backup_* / backup_* prefixes only exist on pre-migration
+                        // leftovers. Counting by extension matches reality for both schemes.
+                        var isPmp = name.EndsWith(".pmp", StringComparison.OrdinalIgnoreCase);
+                        var isZip = name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
+                        if (isPmp)
                         {
                             pmpCount++;
                             pmpBytes += len;
                         }
+                        else if (isZip)
+                        {
+                            zipCount++;
+                            zipBytes += len;
+                        }
+                        else
+                        {
+                            skippedOther++;
+                            if (skippedSamples.Count < 8)
+                                skippedSamples.Add(Path.GetRelativePath(path, file));
+                        }
+                        try
+                        {
+                            var rel = Path.GetRelativePath(path, file);
+                            var top = rel.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)[0];
+                            topDirs.TryGetValue(top, out var c);
+                            topDirs[top] = c + 1;
+                        }
+                        catch { }
                     }
+                }
+                catch { }
+                try
+                {
+                    var topSummary = string.Join(", ", topDirs.OrderByDescending(kv => kv.Value).Take(6).Select(kv => kv.Key + "=" + kv.Value));
+                    _logger.LogDebug("BackupSummary diag: root={root} zip={zipCount}/{zipBytes} pmp={pmpCount}/{pmpBytes} skippedOther={skipped} topDirs=[{top}] skippedSamples=[{samples}]",
+                        path, zipCount, zipBytes, pmpCount, pmpBytes, skippedOther, topSummary, string.Join(" | ", skippedSamples));
                 }
                 catch { }
                 _backupZipCount = zipCount;
@@ -551,118 +426,6 @@ public sealed class SettingsUI : Window
     }
 
     private Action? _penumbraModsChangedHandler;
-    private volatile bool _sqliteMigrationInProgress = false;
-    private float _sqliteMigrationProgress = 0f;
-    private string _sqliteMigrationStage = string.Empty;
-    private string _sqliteMigrationSummary = string.Empty;
-    private DateTime _sqliteMigrationFinishedUtc = DateTime.MinValue;
-    private int _sqliteMigrationEntries = 0;
-    private int _sqliteMigrationDetails = 0;
-    private int _sqliteMigrationMissingDetails = 0;
-    private int _sqliteMigrationDetailErrors = 0;
-
-    private void DrawStateMigrationPanel()
-    {
-        ImGui.TextColored(ShrinkUColors.Accent, "JSON to SQLite Migration");
-        ImGui.TextWrapped("Copies current JSON state data into the SQLite database without removing JSON files.");
-        var sourcePath = _modStateService.GetPathForLegacyJsonState();
-        var targetPath = _modStateService.GetSqliteFilePath();
-        ImGui.TextWrapped($"Source JSON: {sourcePath}");
-        ImGui.TextWrapped($"Target SQLite: {targetPath}");
-
-        if (!_sqliteMigrationInProgress)
-        {
-            if (ImGui.Button("Migrate JSON to SQLite"))
-            {
-                StartSqliteMigration();
-            }
-        }
-        else
-        {
-            ImGui.BeginDisabled();
-            ImGui.Button("Migration running...");
-            ImGui.EndDisabled();
-        }
-
-        if (_sqliteMigrationInProgress)
-        {
-            ImGui.ProgressBar(Math.Clamp(_sqliteMigrationProgress, 0f, 1f), new Vector2(-1f, 0f), $"{_sqliteMigrationProgress * 100f:0}%");
-            if (!string.IsNullOrWhiteSpace(_sqliteMigrationStage))
-            {
-                ImGui.TextWrapped(_sqliteMigrationStage);
-            }
-        }
-
-        if (!string.IsNullOrWhiteSpace(_sqliteMigrationSummary))
-        {
-            ImGui.Spacing();
-            ImGui.TextWrapped(_sqliteMigrationSummary);
-            if (_sqliteMigrationFinishedUtc != DateTime.MinValue)
-            {
-                ImGui.Text($"Finished: {_sqliteMigrationFinishedUtc:yyyy-MM-dd HH:mm:ss} UTC");
-            }
-            ImGui.Text($"Entries migrated: {_sqliteMigrationEntries}");
-            ImGui.Text($"Detail files migrated: {_sqliteMigrationDetails}");
-            ImGui.Text($"Detail files missing: {_sqliteMigrationMissingDetails}");
-            ImGui.Text($"Detail file errors: {_sqliteMigrationDetailErrors}");
-        }
-    }
-
-    private void StartSqliteMigration()
-    {
-        if (_sqliteMigrationInProgress)
-            return;
-
-        _sqliteMigrationInProgress = true;
-        _sqliteMigrationProgress = 0f;
-        _sqliteMigrationStage = "Starting migration...";
-        _sqliteMigrationSummary = string.Empty;
-        _sqliteMigrationFinishedUtc = DateTime.MinValue;
-        _sqliteMigrationEntries = 0;
-        _sqliteMigrationDetails = 0;
-        _sqliteMigrationMissingDetails = 0;
-        _sqliteMigrationDetailErrors = 0;
-
-        var progress = new Progress<ModStateMigrationProgress>(p =>
-        {
-            var total = Math.Max(1, p.TotalSteps);
-            var completed = Math.Clamp(p.CompletedSteps, 0, total);
-            _sqliteMigrationProgress = completed / (float)total;
-            _sqliteMigrationStage = p.Stage ?? string.Empty;
-            _sqliteMigrationEntries = p.MigratedEntries;
-            _sqliteMigrationDetails = p.MigratedDetailFiles;
-            _sqliteMigrationMissingDetails = p.MissingDetailFiles;
-            _sqliteMigrationDetailErrors = p.DetailReadErrors;
-        });
-
-        System.Threading.Tasks.Task.Run(async () =>
-        {
-            try
-            {
-                var result = await _modStateService.MigrateJsonStateToSqliteAsync(progress).ConfigureAwait(false);
-                _sqliteMigrationSummary = result.Message;
-                _sqliteMigrationEntries = result.MigratedEntries;
-                _sqliteMigrationDetails = result.MigratedDetailFiles;
-                _sqliteMigrationMissingDetails = result.MissingDetailFiles;
-                _sqliteMigrationDetailErrors = result.DetailReadErrors;
-                _sqliteMigrationProgress = 1f;
-                _sqliteMigrationStage = result.Success ? "Completed" : "Failed";
-                _sqliteMigrationFinishedUtc = result.FinishedUtc;
-            }
-            catch (Exception ex)
-            {
-                _sqliteMigrationSummary = $"Migration failed: {ex.Message}";
-                _sqliteMigrationStage = "Failed";
-                _sqliteMigrationFinishedUtc = DateTime.UtcNow;
-                try { _logger.LogError(ex, "State migration to SQLite failed"); } catch { }
-            }
-            finally
-            {
-                _sqliteMigrationInProgress = false;
-            }
-        });
-    }
-
     public void Dispose()
     {
         try { if (_penumbraModsChangedHandler != null) _conversionService.OnPenumbraModsChanged -= _penumbraModsChangedHandler; } catch { }

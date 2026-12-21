@@ -1179,6 +1179,11 @@ public TextureConversionService(ILogger logger, PenumbraIpc penumbraIpc, Texture
     // BC7 re-encoding is lossy generation loss and at best wasted work. Files unknown to
     // the inventory (or scanned before a mod update) are passed through unchanged, so
     // this filter can only ever reduce harm. The inventory self-corrects on its next scan.
+    public Helpers.UiExclusionInfo? GetUiExclusionInfo(string modLeaf)
+    {
+        try { return _penumbraIpc.GetUiExclusionInfo(modLeaf); } catch { return null; }
+    }
+
     private Dictionary<string, string[]> FilterOutUiTexturesForMod(string modName, Dictionary<string, string[]> modTextures)
     {
         try
@@ -2012,16 +2017,22 @@ public TextureConversionService(ILogger logger, PenumbraIpc penumbraIpc, Texture
 
     public async Task<HashSet<string>> GetUsedModTexturePathsAsync()
     {
+        var scan = await GetUsedModTexturePathsDetailedAsync().ConfigureAwait(false);
+        return scan.TexturePaths;
+    }
+
+    public async Task<(PenumbraIpc.UsedTextureScanStatus Status, HashSet<string> TexturePaths)> GetUsedModTexturePathsDetailedAsync()
+    {
         if (!_penumbraIpc.APIAvailable)
         {
             _logger.LogDebug("Penumbra API not available; used textures query aborted");
-            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            return (PenumbraIpc.UsedTextureScanStatus.FailedOrUnavailable, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
         }
 
         var scan = await _penumbraIpc.GetCurrentlyUsedTextureModPathsDetailedAsync().ConfigureAwait(false);
         if (scan.Status == PenumbraIpc.UsedTextureScanStatus.GameNotReady)
             _usedTextureFilesUpdatePending = true;
-        return scan.TexturePaths;
+        return scan;
     }
 
     public async Task UpdateAllModUsedTextureFilesAsync()

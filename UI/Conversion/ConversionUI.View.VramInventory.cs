@@ -68,6 +68,7 @@ public sealed partial class ConversionUI
     private long _exclAdjustedPotentialBytes;
     private long _exclAdjustedUncompressedBytes;
     private long _exclExcludedUncompressedBytes;
+    private long _exclActionableUncompressedBytes;
 
     // The inventory scans everything in the Penumbra root, but conversion exclusions
     // (config list + tags, e.g. UI texture mods that must never be compressed) make part
@@ -78,7 +79,7 @@ public sealed partial class ConversionUI
         if (ReferenceEquals(snapshot, _exclTotalsSnapshotRef))
             return;
         _exclTotalsSnapshotRef = snapshot;
-        long potential = 0, uncompressedOpen = 0, uncompressedExcluded = 0;
+        long potential = 0, uncompressedOpen = 0, uncompressedExcluded = 0, uncompressedActionable = 0;
         foreach (var kv in snapshot.ByMod)
         {
             var inv = kv.Value;
@@ -91,21 +92,23 @@ public sealed partial class ConversionUI
                 continue;
             }
             uncompressedOpen += inv.UncompressedVramBytes;
-            potential += Math.Max(0, inv.PotentialSavingsBytes);
+            if (inv.PotentialSavingsBytes >= BenefitDeadbandBytes)
+            {
+                potential += inv.PotentialSavingsBytes;
+                uncompressedActionable += inv.UncompressedVramBytes;
+            }
         }
         _exclAdjustedPotentialBytes = potential;
         _exclAdjustedUncompressedBytes = uncompressedOpen;
         _exclExcludedUncompressedBytes = uncompressedExcluded;
+        _exclActionableUncompressedBytes = uncompressedActionable;
     }
 
     private bool IsModExcludedForInventory(string mod)
     {
         try
         {
-            var cfg = _configService.Current;
-            if (cfg.ExcludedMods != null && cfg.ExcludedMods.Contains(mod))
-                return true;
-            return IsModExcludedByTags(mod);
+            return IsModConfigExcluded(mod);
         }
         catch
         {
@@ -170,17 +173,15 @@ public sealed partial class ConversionUI
         ImGui.SameLine();
         ImGui.TextUnformatted("·");
         ImGui.SameLine();
-        var uncompressedBytes = UncompressedVramOf(snapshot);
+        ComputeExclusionAdjustedTotals(snapshot);
+        var uncompressedBytes = _exclActionableUncompressedBytes;
         if (uncompressedBytes > 0)
         {
             var share = (float)uncompressedBytes / Math.Max(1, snapshot.TotalVramBytes);
             ImGui.TextColored(ShrinkUColors.WarningLight, $"{FormatSize(uncompressedBytes)} uncompressed ({share * 100f:0}%)");
             if (ImGui.IsItemHovered())
             {
-                ComputeExclusionAdjustedTotals(snapshot);
-                var tip = "VRAM footprint of uncompressed textures across ALL scanned mods - not just the rows below. The table columns show per-mod file sizes instead, so single rows are always smaller than this total. Textures redirected to ui/ game paths (interface textures that must never be compressed) are excluded from every ShrinkU number entirely.";
-                if (_exclExcludedUncompressedBytes > 0)
-                    tip += $" Of this, {FormatSize(_exclExcludedUncompressedBytes)} sits in conversion-excluded mods (e.g. UI textures that must not be compressed) and therefore never appears in the conversion-potential list.";
+                var tip = "VRAM footprint of uncompressed textures in mods conversion is actually offered for - the same truth as the list below. Textures in mods below the 1 MiB action threshold, in conversion-excluded mods (e.g. UI textures that must not be compressed) and in mods BC7 would not benefit do not exist for this number.";
                 ImGui.SetTooltip(tip);
             }
         }
@@ -297,8 +298,11 @@ public sealed partial class ConversionUI
             }
             if (inv.UncompressedFiles <= 0)
                 continue;
-            if (inv.PotentialSavingsBytes <= 0)
+            if (inv.PotentialSavingsBytes < BenefitDeadbandBytes)
+            {
                 zeroPotential++;
+                continue;
+            }
             keyed.Add((mod, inv.PotentialSavingsBytes, inv.UncompressedVramBytes));
         }
         keyed.Sort((a, b) =>
@@ -341,7 +345,7 @@ public sealed partial class ConversionUI
                 if (listed.Contains(kv.Key))
                 {
                     uncompressedInListed += inv.UncompressedVramBytes;
-                    if (inv.PotentialSavingsBytes <= 0)
+                    if (inv.PotentialSavingsBytes < BenefitDeadbandBytes)
                     {
                         uncompressedInZeroBenefit += inv.UncompressedVramBytes;
                         zeroBenefitTop.Add((kv.Key, inv.UncompressedVramBytes));
@@ -388,26 +392,6 @@ public sealed partial class ConversionUI
         }
     }
 
-    private InventorySnapshot? _vramDerivedSnapshot;
-    private long _vramDerivedUncompressedBytes;
-
-    private void UpdateVramDerivedValues(InventorySnapshot snapshot)
-    {
-        if (ReferenceEquals(snapshot, _vramDerivedSnapshot))
-            return;
-        _vramDerivedSnapshot = snapshot;
-        long uncompressed = 0;
-        foreach (var mod in snapshot.ByMod.Values)
-            uncompressed += mod.UncompressedVramBytes;
-        _vramDerivedUncompressedBytes = uncompressed;
-    }
-
-    private long UncompressedVramOf(InventorySnapshot snapshot)
-    {
-        UpdateVramDerivedValues(snapshot);
-        return _vramDerivedUncompressedBytes;
-    }
-
     /// <summary>Appends VRAM inventory lines for a mod into the currently open tooltip, if data exists.</summary>
     private void AppendVramTooltipLines(string mod)
     {
@@ -419,13 +403,21 @@ public sealed partial class ConversionUI
 
         ImGui.Separator();
         ImGui.TextUnformatted($"Texture VRAM: {FormatSize(inv.VramBytes)}");
-        if (inv.PotentialSavingsBytes > 0)
+        if (inv.PotentialSavingsBytes >= BenefitDeadbandBytes)
         {
             ImGui.TextUnformatted($"After conversion: {FormatSize(inv.ProjectedVramBytes)} (-{FormatSize(inv.PotentialSavingsBytes)})");
         }
+        else if (inv.PotentialSavingsBytes > 0)
+        {
+            ImGui.TextUnformatted($"After conversion: negligible benefit ({FormatSize(inv.PotentialSavingsBytes)} - below action threshold)");
+        }
+        else if (inv.UncompressedFiles > 0 && inv.VramBytes > 0)
+        {
+            ImGui.TextUnformatted("After conversion: no size benefit - BC7 would not shrink these textures");
+        }
         else if (inv.VramBytes > 0)
         {
-            ImGui.TextUnformatted("After conversion: no size benefit");
+            ImGui.TextUnformatted("After conversion: nothing left to convert");
         }
 
         var parts = new List<string>();

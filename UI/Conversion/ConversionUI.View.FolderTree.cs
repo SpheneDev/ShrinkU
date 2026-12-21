@@ -121,8 +121,18 @@ public sealed partial class ConversionUI
                 ImGui.PopFont();
                 ImGui.SameLine();
                 if (!_folderCountsCache.TryGetValue(fullPath, out var cvals))
-                    cvals = (0, 0, 0, 0);
+                    cvals = (0, 0, 0, 0, 0);
                 ImGui.TextColored(folderColor, $"{name} (mods {cvals.modsConverted}/{cvals.modsTotal}, textures {cvals.texturesConverted}/{cvals.texturesTotal})");
+                if (ImGui.IsItemHovered())
+                {
+                    ImGui.BeginTooltip();
+                    ImGui.TextUnformatted($"mods: {cvals.modsConverted} of {cvals.modsTotal} done (all convertible textures BC7, or nothing convertible)");
+                    ImGui.TextUnformatted($"textures: {cvals.texturesConverted} of {cvals.texturesTotal} converted to BC7 (live header truth)");
+                    ImGui.TextUnformatted($"backups: {cvals.modsBackedUp} of {cvals.modsTotal} mods have a backup");
+                    if (_filterPenumbraUsedOnly)
+                        ImGui.TextUnformatted("Penumbra Used Only active: counts cover in-use textures only");
+                    ImGui.EndTooltip();
+                }
                 ImGui.TableSetColumnIndex(3);
                 if (!_folderSizeCache.TryGetValue(fullPath, out var sizePair))
                     sizePair = (0, 0);
@@ -163,7 +173,7 @@ public sealed partial class ConversionUI
                     }
                     var isOrphan = _orphaned.Any(x => string.Equals(x.ModFolderName, mod, StringComparison.OrdinalIgnoreCase));
                     var hasBackup = GetOrQueryModBackup(mod);
-                    var excluded = (!hasBackup && !isOrphan && IsModExcludedByTags(mod));
+                    var excluded = IsModConfigExcluded(mod);
                     var isNonConvertible = files.Count == 0;
 
                     if (drawModRow)
@@ -176,6 +186,8 @@ public sealed partial class ConversionUI
                         nodeFlags |= ImGuiTreeNodeFlags.Bullet | ImGuiTreeNodeFlags.Leaf;
                     int totalAll = 0;
                     int convertedAll = 0;
+                    var usedTreeSizesBacked = false;
+                    long usedTreeOrigVram = 0, usedTreeCurVram = 0;
                     string header;
                     if (drawModRow)
                     {
@@ -199,6 +211,24 @@ public sealed partial class ConversionUI
                         var invSnapTree = _inventoryService?.Snapshot;
                         if (invSnapTree != null && invSnapTree.ByMod.TryGetValue(mod, out var invTree) && invTree != null && invTree.FileCount > 0)
                             displayConvertedTree = Math.Min(invTree.OptimalCompressedFiles, totalAll);
+                        if (_filterPenumbraUsedOnly && !isOrphan)
+                        {
+                            GetUsedOnlyCounts(mod, files, out var usedTotalTree, out var usedConvertedTree, out var usedInvBackedTree);
+                            if (usedTotalTree > 0)
+                            {
+                                totalAll = usedTotalTree;
+                                if (usedInvBackedTree)
+                                {
+                                    displayConvertedTree = Math.Min(usedConvertedTree, totalAll);
+                                    convertedAll = displayConvertedTree;
+                                }
+                            }
+                        }
+                        if (_filterPenumbraUsedOnly && !isOrphan)
+                        {
+                            GetUsedOnlyVramSums(mod, out usedTreeOrigVram, out usedTreeCurVram, out var usedTreeCovered);
+                            usedTreeSizesBacked = usedTreeCovered > 0;
+                        }
                         header = hasBackup
                             ? $"{ResolveModDisplayName(mod)} ({displayConvertedTree}/{totalAll})"
                             : $"{ResolveModDisplayName(mod)} ({totalAll})";
@@ -423,8 +453,26 @@ public sealed partial class ConversionUI
                     var stateSnap = _modStateSnapshot ?? _modStateService.Snapshot();
                     stateSnap.TryGetValue(mod, out var modState);
                     long modOriginalBytes = modState != null && modState.OriginalBytes > 0 ? modState.OriginalBytes : GetOrQueryModOriginalTotal(mod);
-                    var hideStatsForNoTextures = totalAll == 0;
-                    if (drawModRow && hideStatsForNoTextures)
+                    var usedTreeSuppressesSizes = false;
+                    if (_filterPenumbraUsedOnly && !isOrphan)
+                    {
+                        if (usedTreeSizesBacked)
+                            modOriginalBytes = usedTreeOrigVram;
+                        else
+                            usedTreeSuppressesSizes = true;
+                    }
+                    var treeCompressedMeasured = !isOrphan && hasBackup && modState != null && modState.CurrentBytes > 0 && !modState.InstalledButNotConverted;
+                    var treeNoBenefitRow = !_filterPenumbraUsedOnly && !isOrphan && totalAll > 0 && !treeCompressedMeasured && IsNoBenefitRow(mod);
+                    var hideStatsForNoTextures = totalAll == 0 || usedTreeSuppressesSizes;
+                    if (drawModRow && treeNoBenefitRow)
+                    {
+                        var footprint = GetModInventoryVram(mod);
+                        if (footprint > 0)
+                            DrawRightAlignedSize(footprint);
+                        else
+                            ImGui.TextUnformatted("");
+                    }
+                    else if (drawModRow && (hideStatsForNoTextures || modOriginalBytes <= 0))
                         ImGui.TextUnformatted("");
                     else if (drawModRow)
                         DrawRightAlignedSize(modOriginalBytes);
@@ -434,8 +482,18 @@ public sealed partial class ConversionUI
                     var hideCompressed = modState != null && modState.InstalledButNotConverted;
                     if (!isOrphan && hasBackup && modState != null && modState.CurrentBytes > 0 && !hideCompressed)
                         modCurrentBytes = modState.CurrentBytes;
+                    if (usedTreeSizesBacked)
+                        modCurrentBytes = usedTreeCurVram;
+                    else if (usedTreeSuppressesSizes)
+                        modCurrentBytes = 0;
                     if (drawModRow && hideStatsForNoTextures)
                         ImGui.TextUnformatted("");
+                    else if (drawModRow && treeNoBenefitRow && modCurrentBytes <= 0)
+                    {
+                        DrawRightAlignedTextColored("n/a", _compressedTextColor);
+                        if (ImGui.IsItemHovered())
+                            ImGui.SetTooltip("Not compressible: the inventory proves BC7 compression would not benefit these textures.");
+                    }
                     else if (drawModRow && modCurrentBytes <= 0)
                         DrawRightAlignedTextColored("-", _compressedTextColor);
                     else if (drawModRow)
