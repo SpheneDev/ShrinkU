@@ -195,8 +195,12 @@ public sealed partial class ConversionUI
                         }
                         // Re-evaluate non-convertible based on all textures, not current filter
                         isNonConvertible = totalAll <= 0;
+                        var displayConvertedTree = convertedAll;
+                        var invSnapTree = _inventoryService?.Snapshot;
+                        if (invSnapTree != null && invSnapTree.ByMod.TryGetValue(mod, out var invTree) && invTree != null && invTree.FileCount > 0)
+                            displayConvertedTree = Math.Min(invTree.OptimalCompressedFiles, totalAll);
                         header = hasBackup
-                            ? $"{ResolveModDisplayName(mod)} ({convertedAll}/{totalAll})"
+                            ? $"{ResolveModDisplayName(mod)} ({displayConvertedTree}/{totalAll})"
                             : $"{ResolveModDisplayName(mod)} ({totalAll})";
                     }
                     else
@@ -311,7 +315,15 @@ public sealed partial class ConversionUI
                         ImGui.TextUnformatted($"Penumbra ModDir: {mod}");
                         ImGui.TextUnformatted($"Used by Penumbra: {(IsModUsedByPenumbra(mod, entryState) ? "Yes" : "No")}");
                         var showConvertedCount = hasBackup && !(entryState != null && entryState.InstalledButNotConverted);
-                        ImGui.TextUnformatted($"Textures: {(showConvertedCount ? convertedAll : 0)}/{totalAll} converted");
+                        var invSnapTip2 = _inventoryService?.Snapshot;
+                        if (invSnapTip2 != null && invSnapTip2.ByMod.TryGetValue(mod, out var invTip2) && invTip2.FileCount > 0)
+                        {
+                            ImGui.TextUnformatted($"Textures: {invTip2.OptimalCompressedFiles}/{totalAll} converted to BC7");
+                        }
+                        else
+                        {
+                            ImGui.TextUnformatted($"Textures: {(showConvertedCount ? convertedAll : 0)}/{totalAll} tracked in backup");
+                        }
                         if (comparedFilesTip > 0)
                             ImGui.TextUnformatted($"Compared: {comparedFilesTip}");
                         ImGui.TextUnformatted($"Uncompressed: {FormatSize(origBytesTip)}");
@@ -351,6 +363,7 @@ public sealed partial class ConversionUI
                         if (!string.IsNullOrWhiteSpace(auth)) ImGui.TextUnformatted($"Author: {auth}");
                         var enabledState = _modEnabledStates.TryGetValue(mod, out var st) ? (st.Enabled ? "Enabled" : "Disabled") : "Disabled";
                         ImGui.TextUnformatted($"State: {enabledState}");
+                        AppendVramTooltipLines(mod);
                         ImGui.EndTooltip();
                     }
                     var hasPersistent = false;

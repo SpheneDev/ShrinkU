@@ -19,11 +19,14 @@ public sealed class TextureConversionService : IDisposable
     private readonly TextureBackupService _backupService;
     private readonly ShrinkUConfigService _configService;
     private readonly ModStateService _modStateService;
+    private readonly TextureInventoryService? _inventoryService;
 
     private readonly Progress<(string, int)> _conversionProgress = new();
     private readonly Progress<(string, int, int)> _backupProgress = new();
     private CancellationTokenSource _cts = new();
     private volatile bool _cancelRequested = false;
+    private readonly SemaphoreSlim _conversionLock = new(1, 1);
+    private int _conversionRequestVersion;
     public bool IsConverting { get; private set; } = false;
     private DateTime _lastChangeTriggerUtc = DateTime.MinValue;
 
@@ -73,13 +76,14 @@ public sealed class TextureConversionService : IDisposable
     private readonly SemaphoreSlim _modFileRefreshSemaphore = new(1, 1);
     private const int LargeStartupModThreshold = 400;
 
-public TextureConversionService(ILogger logger, PenumbraIpc penumbraIpc, TextureBackupService backupService, ShrinkUConfigService configService, ModStateService modStateService)
+public TextureConversionService(ILogger logger, PenumbraIpc penumbraIpc, TextureBackupService backupService, ShrinkUConfigService configService, ModStateService modStateService, TextureInventoryService? inventoryService = null)
 {
     _logger = logger;
     _penumbraIpc = penumbraIpc;
     _backupService = backupService;
     _configService = configService;
     _modStateService = modStateService;
+        _inventoryService = inventoryService;
 
         _conversionProgress.ProgressChanged += (_, e) => OnConversionProgress?.Invoke(e);
         _backupProgress.ProgressChanged += (_, e) => OnBackupProgress?.Invoke(e);
@@ -1171,6 +1175,84 @@ public TextureConversionService(ILogger logger, PenumbraIpc penumbraIpc, Texture
         };
     }
 
+    // Never re-convert what the inventory already proves to be optimally compressed:
+    // BC7 re-encoding is lossy generation loss and at best wasted work. Files unknown to
+    // the inventory (or scanned before a mod update) are passed through unchanged, so
+    // this filter can only ever reduce harm. The inventory self-corrects on its next scan.
+    private Dictionary<string, string[]> FilterOutUiTexturesForMod(string modName, Dictionary<string, string[]> modTextures)
+    {
+        try
+        {
+            var modAbs = _backupService.GetModAbsolutePath(modName);
+            if (string.IsNullOrWhiteSpace(modAbs) || !Directory.Exists(modAbs))
+                return modTextures;
+            var redirections = Helpers.UiTextureFilter.GetAllRedirections(modAbs!);
+            var filtered = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+            var skipped = 0;
+            foreach (var kvp in modTextures)
+            {
+                if (Helpers.UiTextureFilter.IsExcludedTextureFile(modAbs!, kvp.Key, redirections))
+                {
+                    skipped++;
+                    continue;
+                }
+                filtered[kvp.Key] = kvp.Value;
+            }
+            if (skipped == 0)
+                return modTextures;
+            try { _logger.LogDebug("UiFilter funnel: excluded {skipped} interface/orphan textures from conversion of {mod}", skipped, modName); } catch { }
+            return filtered;
+        }
+        catch
+        {
+            return modTextures;
+        }
+    }
+
+    private Dictionary<string, string[]> FilterOutInventoryProvenOptimalFiles(Dictionary<string, string[]> textures)
+    {
+        try
+        {
+            var snapshot = _inventoryService?.Snapshot;
+            if (snapshot == null)
+                return textures;
+
+            var optimalPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in snapshot.ByMod)
+            {
+                var modInv = kv.Value;
+                if (modInv == null)
+                    continue;
+                foreach (var f in modInv.Files)
+                {
+                    if (f != null && f.Class == TextureFormatMath.CompressionClass.OptimalCompressed && !string.IsNullOrWhiteSpace(f.FullPath))
+                        optimalPaths.Add(f.FullPath);
+                }
+            }
+            if (optimalPaths.Count == 0)
+                return textures;
+
+            var filtered = new Dictionary<string, string[]>(StringComparer.Ordinal);
+            var skipped = 0;
+            foreach (var kvp in textures)
+            {
+                if (optimalPaths.Contains(kvp.Key))
+                {
+                    skipped++;
+                    continue;
+                }
+                filtered[kvp.Key] = kvp.Value;
+            }
+            if (skipped > 0)
+                try { _logger.LogDebug("Conversion candidates filtered: skipped {skipped} inventory-proven BC7+ files of {total}", skipped, textures.Count); } catch { }
+            return filtered;
+        }
+        catch
+        {
+            return textures;
+        }
+    }
+
     public async Task StartConversionAsync(Dictionary<string, string[]> textures)
     {
         if (!_penumbraIpc.APIAvailable)
@@ -1179,16 +1261,43 @@ public TextureConversionService(ILogger logger, PenumbraIpc penumbraIpc, Texture
             return;
         }
 
+        // Self-serializing conversion: if a run is in progress, cancel it and wait for
+        // its completion before starting the new one. Callers must not perform their own
+        // cancel/wait orchestration.
+        if (IsConverting)
+        {
+            try { _logger.LogDebug("Conversion already running; cancelling previous run before starting new one"); } catch { }
+            Cancel();
+        }
+
+        // Last-write-wins coalescing: when several triggers queue behind the running conversion,
+        // only the newest candidate set actually runs - earlier waiters carry stale outfit state.
+        var myVersion = Interlocked.Increment(ref _conversionRequestVersion);
+
+        await _conversionLock.WaitAsync().ConfigureAwait(false);
+
         PerfStep traceTotal = default;
         try
         {
+            if (myVersion != Volatile.Read(ref _conversionRequestVersion))
+            {
+                try { _logger.LogDebug("Skipping superseded conversion request v{version}; a newer trigger is queued", myVersion); } catch { }
+                return;
+            }
             IsConverting = true;
             // Reset cancellation state for this run
             _cts.Dispose();
             _cts = new CancellationTokenSource();
+            _cancelRequested = false;
             var token = _cts.Token;
 
             traceTotal = PerfTrace.Step(_logger, "StartConversion total");
+            textures = FilterOutInventoryProvenOptimalFiles(textures);
+            if (textures.Count == 0)
+            {
+                try { _logger.LogDebug("Conversion skipped: all candidate files are already optimally compressed per inventory"); } catch { }
+                return;
+            }
             var root = _penumbraIpc.ModDirectory ?? string.Empty;
             var usedPathPrefixes = await BuildUsedPathModPrefixesAsync().ConfigureAwait(false);
             var byMod = new Dictionary<string, Dictionary<string, string[]>>(StringComparer.OrdinalIgnoreCase);
@@ -1222,15 +1331,20 @@ public TextureConversionService(ILogger logger, PenumbraIpc penumbraIpc, Texture
             {
                 var modName = kv.Key;
                 var modTextures = kv.Value;
+                // Defense in depth: even if a caller passes ui/-game-path files directly, conversion
+                // must never touch them - compressing UI textures breaks the game interface.
+                modTextures = FilterOutUiTexturesForMod(modName, modTextures);
+                if (modTextures.Count == 0)
+                    continue;
                 currentModIndex++;
                 var modFileTotal = modTextures.Count;
                 OnModProgress?.Invoke((modName, currentModIndex, totalMods, modFileTotal));
 
                 if (_configService.Current.EnableFullModBackupBeforeConversion)
                 {
-                    bool hasPmp = false;
-                    try { hasPmp = await _backupService.HasPmpBackupForModAsync(modName).ConfigureAwait(false); } catch { }
-                    if (!hasPmp)
+                    bool backupCurrent = false;
+                    try { backupCurrent = await _backupService.IsLatestPmpBackupCurrentAsync(modName, token).ConfigureAwait(false); } catch { }
+                    if (!backupCurrent)
                     {
                         var tracePmp = PerfTrace.Step(_logger, $"Ensure PMP {modName}");
                         await _backupService.CreateFullModBackupAsync(modName, _backupProgress, token).ConfigureAwait(false);
@@ -1309,8 +1423,12 @@ public TextureConversionService(ILogger logger, PenumbraIpc penumbraIpc, Texture
         {
             _cancelRequested = false;
             IsConverting = false;
-            OnConversionCompleted?.Invoke();
             traceTotal.Dispose();
+            _conversionLock.Release();
+            // Fired after the lock is released: subscribers may chain a new conversion run
+            // without blocking, and a throwing subscriber can never strand the lock.
+            try { OnConversionCompleted?.Invoke(); }
+            catch (Exception ex) { _logger.LogDebug(ex, "OnConversionCompleted subscriber threw"); }
         }
     }
 
@@ -1663,10 +1781,13 @@ public TextureConversionService(ILogger logger, PenumbraIpc penumbraIpc, Texture
         {
             if (string.IsNullOrWhiteSpace(modPath) || !Directory.Exists(modPath))
                 return Task.FromResult(files);
+            var redirections = Helpers.UiTextureFilter.GetAllRedirections(modPath);
             foreach (var f in Directory.EnumerateFiles(modPath, "*.*", SearchOption.AllDirectories)
                                        .Where(p => p.EndsWith(".tex", StringComparison.OrdinalIgnoreCase)
                                                 || p.EndsWith(".dds", StringComparison.OrdinalIgnoreCase)))
             {
+                if (Helpers.UiTextureFilter.IsExcludedTextureFile(modPath, f, redirections))
+                    continue;
                 files.Add(f);
             }
         }
@@ -2330,6 +2451,7 @@ public TextureConversionService(ILogger logger, PenumbraIpc penumbraIpc, Texture
         try { _modSettingRefreshSemaphore.Dispose(); } catch { }
         try { _modFileRefreshSemaphore.Dispose(); } catch { }
         try { _pathSyncSemaphore.Dispose(); } catch { }
+        try { _conversionLock.Dispose(); } catch { }
         try { _cts.Cancel(); } catch { }
         try { _cts.Dispose(); } catch { }
     }

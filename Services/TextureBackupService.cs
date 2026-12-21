@@ -1249,6 +1249,105 @@ public sealed class TextureBackupService
         }
     }
 
+    /// <summary>
+    /// Answers whether the latest PMP backup still secures every original (non-conversion-output)
+    /// texture currently on disk. Returns false when no backup exists, originals are missing or
+    /// size-mismatched, or the check cannot be performed - the safe direction, because callers
+    /// treat false as "create a fresh backup". Same-size content edits are not detected.
+    /// </summary>
+    public async Task<bool> IsLatestPmpBackupCurrentAsync(string modFolderName, CancellationToken token)
+    {
+        try
+        {
+            var backupDirectory = _configService.Current.BackupFolderPath;
+            var modAbs = GetModAbsolutePath(modFolderName);
+            if (string.IsNullOrWhiteSpace(backupDirectory) || string.IsNullOrWhiteSpace(modAbs) || !Directory.Exists(modAbs))
+                return false;
+
+            var modBackupDir = Path.Combine(backupDirectory, modFolderName);
+            var latestPmp = Directory.Exists(modBackupDir) ? GetLatestPmpBackupPath(modBackupDir) : null;
+            if (string.IsNullOrEmpty(latestPmp) || !File.Exists(latestPmp))
+                return false;
+
+            return await Task.Run(() => CompareBackupToModDirectory(latestPmp, modAbs!), token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            try { _logger.LogDebug(ex, "Backup freshness check failed for {mod}, treating as stale", modFolderName); } catch { }
+            return false;
+        }
+    }
+
+    // Compression-aware freshness: a backup is current when every texture on disk that
+    // cannot be a conversion output (uncompressed or legacy BC1-3 - i.e. original content)
+    // is already secured in the backup with matching size. A fully converted mod therefore
+    // never triggers a re-backup, which protects the uncompressed originals inside the
+    // existing backup from being overwritten by compressed data. Non-texture files are
+    // ignored: conversion never transforms them, so they cannot lose restorability.
+    private static bool CompareBackupToModDirectory(string pmpPath, string modAbs)
+    {
+        var backupEntries = ReadZipEntrySizes(pmpPath);
+        if (backupEntries == null)
+            return false;
+        var states = new List<Helpers.BackupFreshnessMath.TextureFileState>();
+        foreach (var file in Directory.EnumerateFiles(modAbs, "*", SearchOption.AllDirectories))
+        {
+            if (TryReadTextureFileState(modAbs, file, out var state))
+                states.Add(state);
+        }
+        return Helpers.BackupFreshnessMath.IsBackupCurrent(backupEntries, states);
+    }
+
+    private static bool TryReadTextureFileState(string modAbs, string file, out Helpers.BackupFreshnessMath.TextureFileState state)
+    {
+        state = default;
+        var ext = Path.GetExtension(file);
+        var isTex = string.Equals(ext, ".tex", StringComparison.OrdinalIgnoreCase);
+        var isDds = string.Equals(ext, ".dds", StringComparison.OrdinalIgnoreCase);
+        if (!isTex && !isDds)
+            return false;
+        try
+        {
+            var fi = new FileInfo(file);
+            if (!fi.Exists || fi.Length < 20)
+                return false;
+            Span<byte> header = stackalloc byte[256];
+            using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            var read = fs.Read(header);
+            var info = isTex
+                ? Helpers.TextureFormatMath.ParseTexHeader(header.Slice(0, read))
+                : Helpers.TextureFormatMath.ParseDdsHeader(header.Slice(0, read));
+            var rel = Path.GetRelativePath(modAbs, file).Replace('\\', '/');
+            state = new Helpers.BackupFreshnessMath.TextureFileState(rel, fi.Length, info.Format.Class);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static Dictionary<string, long>? ReadZipEntrySizes(string pmpPath)
+    {
+        try
+        {
+            var result = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            using var za = ZipFile.OpenRead(pmpPath);
+            foreach (var e in za.Entries)
+            {
+                var name = e.FullName?.Replace('\\', '/');
+                if (string.IsNullOrWhiteSpace(name) || name.EndsWith("/", StringComparison.Ordinal))
+                    continue;
+                result[name] = e.Length;
+            }
+            return result;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public async Task<bool> CreateFullModBackupAsync(string modFolderName, IProgress<(string,int,int)>? progress, CancellationToken token)
     {
         try

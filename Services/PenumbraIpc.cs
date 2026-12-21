@@ -665,24 +665,14 @@ public sealed class PenumbraIpc : IDisposable
                 int fileCount = 0;
                 try
                 {
-                    foreach (var file in Directory.EnumerateFiles(root, "*.*", SearchOption.AllDirectories))
+                    var modDirs = GetModDirectoryKeysForScan();
+                    if (modDirs.Count > 0)
                     {
-                        if (file.EndsWith(".tex", StringComparison.OrdinalIgnoreCase)
-                            || file.EndsWith(".dds", StringComparison.OrdinalIgnoreCase))
-                        {
-                            var rel = Path.GetRelativePath(root, file);
-                            var parts = rel.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                            var modName = parts.Length > 1 ? parts[0] : "<unknown>";
-                            if (ShouldSkipModRootFolder(modName))
-                                continue;
-                            if (!result.TryGetValue(modName, out var list))
-                            {
-                                list = new List<string>();
-                                result[modName] = list;
-                            }
-                            list.Add(file);
-                            fileCount++;
-                        }
+                        fileCount = ScanFilesPerModDirectory(root, modDirs, result);
+                    }
+                    else
+                    {
+                        fileCount = ScanFilesByFirstSegmentFallback(root, result);
                     }
                 }
                 catch
@@ -705,6 +695,169 @@ public sealed class PenumbraIpc : IDisposable
             });
             return _groupedScanInFlight;
         }
+    }
+
+    private List<string> GetModDirectoryKeysForScan()
+    {
+        var modDirs = new List<string>();
+        try
+        {
+            if (!APIAvailable)
+                return modDirs;
+            foreach (var kv in _penumbraGetModList.Invoke())
+            {
+                var modDir = kv.Key;
+                if (!string.IsNullOrWhiteSpace(modDir) && !ShouldSkipModRootFolder(modDir))
+                    modDirs.Add(modDir);
+            }
+        }
+        catch
+        {
+            modDirs.Clear();
+        }
+        return modDirs;
+    }
+
+    private static string LeafKeyOfModDirectory(string modDir)
+    {
+        var normalized = (modDir ?? string.Empty).Replace('/', Path.DirectorySeparatorChar)
+            .Replace('\\', Path.DirectorySeparatorChar)
+            .Trim()
+            .TrimEnd(Path.DirectorySeparatorChar);
+        if (normalized.Length == 0)
+            return string.Empty;
+        var lastSep = normalized.LastIndexOf(Path.DirectorySeparatorChar);
+        if (lastSep < 0)
+            return normalized;
+        if (lastSep >= normalized.Length - 1)
+            return string.Empty;
+        return normalized.Substring(lastSep + 1).Trim();
+    }
+
+    private static bool IsTextureFilePath(string file)
+    {
+        return file.EndsWith(".tex", StringComparison.OrdinalIgnoreCase)
+            || file.EndsWith(".dds", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private int ScanFilesPerModDirectory(string root, List<string> modDirs, Dictionary<string, List<string>> result)
+    {
+        int fileCount = 0;
+        int uiFilteredFiles = 0;
+        int orphanFilteredFiles = 0;
+        int uiAffectedMods = 0;
+        foreach (var modDir in modDirs)
+        {
+            var leaf = LeafKeyOfModDirectory(modDir);
+            if (leaf.Length == 0)
+                continue;
+            var absDir = Path.Combine(root, modDir);
+            if (!Directory.Exists(absDir))
+                continue;
+            IEnumerable<string> files;
+            try { files = Directory.EnumerateFiles(absDir, "*.*", SearchOption.AllDirectories); }
+            catch { continue; }
+            // Interface textures (ui/ + common/font/ game paths) and orphan files without any
+            // redirection never enter ShrinkU: excluded from every scan, list, counter and
+            // inventory number. The full redirection map drives the classification.
+            var redirections = Helpers.UiTextureFilter.GetAllRedirections(absDir);
+            var modUiFiltered = 0;
+            var modOrphanFiltered = 0;
+            foreach (var file in files)
+            {
+                if (!IsTextureFilePath(file))
+                    continue;
+                if (Helpers.UiTextureFilter.IsExcludedTextureFile(absDir, file, redirections))
+                {
+                    var rel = Helpers.UiTextureFilterMath.NormalizeLocalPath(Path.GetRelativePath(absDir, file));
+                    if (!redirections.ContainsKey(rel) && redirections.Count > 0 && !Helpers.UiTextureFilterMath.IsUiPathByShape(rel))
+                        modOrphanFiltered++;
+                    else
+                        modUiFiltered++;
+                    continue;
+                }
+                if (!result.TryGetValue(leaf, out var list))
+                {
+                    list = new List<string>();
+                    result[leaf] = list;
+                }
+                list.Add(file);
+                fileCount++;
+            }
+            if (modUiFiltered > 0 || modOrphanFiltered > 0)
+            {
+                uiAffectedMods++;
+                uiFilteredFiles += modUiFiltered;
+                orphanFilteredFiles += modOrphanFiltered;
+            }
+            if (leaf.IndexOf("frost", StringComparison.OrdinalIgnoreCase) >= 0)
+                LogUiFilterModDetail(absDir, leaf, redirections);
+        }
+        if (uiFilteredFiles > 0 || orphanFilteredFiles > 0)
+            try { _logger.LogDebug("UiFilter diag: filtered {files} ui/ game-path + {orphans} orphan textures across {mods} mods (scan-level exclusion)", uiFilteredFiles, orphanFilteredFiles, uiAffectedMods); } catch { }
+        return fileCount;
+    }
+
+    private void LogUiFilterModDetail(string absDir, string leaf, IReadOnlyDictionary<string, string> redirections)
+    {
+        try
+        {
+            var byJson = 0;
+            var byShape = 0;
+            var passed = new List<string>();
+            var uiSamples = new List<string>();
+            foreach (var file in Directory.EnumerateFiles(absDir, "*.*", SearchOption.AllDirectories))
+            {
+                if (!IsTextureFilePath(file))
+                    continue;
+                var rel = Helpers.UiTextureFilterMath.NormalizeLocalPath(Path.GetRelativePath(absDir, file));
+                redirections.TryGetValue(rel, out var gamePath);
+                if (Helpers.UiTextureFilterMath.ShouldExcludeFile(rel, redirections))
+                {
+                    if (gamePath != null) byJson++; else byShape++;
+                    if (uiSamples.Count < 6)
+                        uiSamples.Add(rel + " -> " + (gamePath ?? "(unmapped)"));
+                    continue;
+                }
+                passed.Add(rel + " -> " + (gamePath ?? "(no redirection)"));
+            }
+            _logger.LogDebug("UiFilter frost-detail: mod={mod} redirections={redir} uiByJson={byJson} uiByShape={byShape} nonUi={nonUi}",
+                leaf, redirections.Count, byJson, byShape, passed.Count);
+            foreach (var sample in uiSamples)
+                _logger.LogDebug("UiFilter frost-ui-sample: {sample}", sample);
+            var cap = Math.Min(passed.Count, 80);
+            for (var i = 0; i < cap; i++)
+                _logger.LogDebug("UiFilter frost-nonui: {file}", passed[i]);
+            if (passed.Count > cap)
+                _logger.LogDebug("UiFilter frost-nonui: ... +{more} more", passed.Count - cap);
+        }
+        catch (Exception ex)
+        {
+            try { _logger.LogDebug("UiFilter frost-detail failed: {err}", ex.Message); } catch { }
+        }
+    }
+
+    private static int ScanFilesByFirstSegmentFallback(string root, Dictionary<string, List<string>> result)
+    {
+        int fileCount = 0;
+        foreach (var file in Directory.EnumerateFiles(root, "*.*", SearchOption.AllDirectories))
+        {
+            if (!IsTextureFilePath(file))
+                continue;
+            var rel = Path.GetRelativePath(root, file);
+            var parts = rel.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var modName = parts.Length > 1 ? parts[0] : "<unknown>";
+            if (ShouldSkipModRootFolder(modName))
+                continue;
+            if (!result.TryGetValue(modName, out var list))
+            {
+                list = new List<string>();
+                result[modName] = list;
+            }
+            list.Add(file);
+            fileCount++;
+        }
+        return fileCount;
     }
 
     private void ClearGroupedScanCache()

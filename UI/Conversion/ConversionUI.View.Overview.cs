@@ -467,6 +467,9 @@ public sealed partial class ConversionUI
             }
         }
 
+        if (_vramPotentialViewActive)
+            mods = FilterAndSortModsByPotential(mods);
+
         TableCatNode? root = null;
 
         var selectAllClicked = ImGui.Button("Select All");
@@ -507,7 +510,6 @@ public sealed partial class ConversionUI
                 {
                     var caps = EvaluateModCapabilities(mod);
                     if (caps.Excluded) continue;
-                    if (caps.HasAnyBackup) continue;
                     if (!caps.CanConvert) continue;
                     var files = visibleByMod.TryGetValue(mod, out var v) && v != null ? v : new List<string>();
                     List<string>? allFilesForMod = null;
@@ -594,6 +596,21 @@ public sealed partial class ConversionUI
             ImGui.SameLine();
             ImGui.TextUnformatted("Penumbra Used-Only active");
         }
+        if (_vramPotentialViewActive)
+        {
+            ImGui.SameLine();
+            ImGui.PushFont(UiBuilder.IconFont);
+            ImGui.TextColored(ShrinkUColors.WarningLight, FontAwesomeIcon.InfoCircle.ToIconString());
+            var potViewIconHovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
+            ImGui.PopFont();
+            if (potViewIconHovered)
+                ImGui.SetTooltip("Only mods with conversion potential are shown, largest savings first. Toggle the sort button in the VRAM strip to return to the grouped view.");
+
+            ImGui.SameLine();
+            ImGui.TextUnformatted("Conversion-potential view active");
+        }
+
+        DrawVramSummaryStrip();
 
         float availY = ImGui.GetContentRegionAvail().Y;
         float frameH = ImGui.GetFrameHeight();
@@ -614,19 +631,29 @@ public sealed partial class ConversionUI
 
             var expandedFoldersSig = string.Join(",", _expandedFolders.OrderBy(s => s, StringComparer.Ordinal));
             var expandedModsSig = string.Join(",", _expandedMods.OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
-            var sig = string.Concat(expandedFoldersSig, "|", expandedModsSig, "|", visibleByMod.Count.ToString(), "|", (_configService.Current.ShowModFilesInOverview ? "1" : "0"), "|", _scanFilter, "|", _filterPenumbraUsedOnly ? "1" : "0", "|", _filterNonConvertibleMods ? "1" : "0", "|", _filterInefficientMods ? "1" : "0", "|", _modPathsSig, "|", _orphanRevision.ToString());
+            var inventorySig = _inventoryService?.Snapshot?.CreatedUtc.Ticks.ToString() ?? "0";
+            var sig = string.Concat(expandedFoldersSig, "|", expandedModsSig, "|", visibleByMod.Count.ToString(), "|", mods.Count.ToString(), "|", (_configService.Current.ShowModFilesInOverview ? "1" : "0"), "|", _scanFilter, "|", _filterPenumbraUsedOnly ? "1" : "0", "|", _filterNonConvertibleMods ? "1" : "0", "|", _filterInefficientMods ? "1" : "0", "|", _modPathsSig, "|", _orphanRevision.ToString(), "|", _vramPotentialViewActive ? "1" : "0", "|", inventorySig);
             if (!string.Equals(sig, _flatRowsSig, StringComparison.Ordinal))
             {
-                root = BuildTableCategoryTree(mods);
+                try { _logger.LogDebug("RowRebuild diag: potView={pot} mods={mods} visible={vis} scanned={scan} eyeFilter={eye} nonConvFilter={nc} orphans={orph}", _vramPotentialViewActive, mods.Count, visibleByMod.Count, _scannedByMod.Count, _filterPenumbraUsedOnly, _filterNonConvertibleMods, _orphaned.Count); } catch { }
                 _flatRows.Clear();
-                BuildFlatRows(root, visibleByMod, string.Empty, 0);
+                if (_vramPotentialViewActive)
+                {
+                    BuildFlatRowsByPotentialOrder(mods, visibleByMod);
+                }
+                else
+                {
+                    root = BuildTableCategoryTree(mods);
+                    BuildFlatRows(root, visibleByMod, string.Empty, 0);
+                }
                 _cachedTotalRows = _flatRows.Count;
                 _flatRowsSig = sig;
                 _folderSizeCache.Clear();
                 _folderSizeCacheSig = string.Concat(_flatRowsSig, "|", _perModSavingsRevision.ToString());
                 _folderCountsCache.Clear();
                 _folderCountsCacheSig = string.Concat(_flatRowsSig, "|", _perModSavingsRevision.ToString());
-                BuildFolderCountsCache(root, visibleByMod, string.Empty);
+                if (root != null)
+                    BuildFolderCountsCache(root, visibleByMod, string.Empty);
             }
             _modSelectionOrder.Clear();
             _modSelectionOrder.AddRange(_flatRows.Where(r => r.Kind == FlatRowKind.Mod).Select(r => r.Mod));

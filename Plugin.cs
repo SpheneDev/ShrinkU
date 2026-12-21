@@ -31,6 +31,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly PenumbraFolderWatcherService _penumbraFolderWatcher;
     private readonly BackupFolderWatcherService _backupFolderWatcher;
     private readonly ConversionUI _conversionUi;
+    private readonly TextureInventoryService _inventoryService;
     private readonly SettingsUI _settingsUi;
     private readonly FirstRunSetupUI _firstRunUi;
     private readonly ShrinkU.Interop.ShrinkUIpc _shrinkuIpc;
@@ -55,7 +56,8 @@ public sealed class Plugin : IDalamudPlugin
         _debugTrace = new DebugTraceService(1000);
         _modStateService = new ModStateService(_logger, _configService, _debugTrace);
         _backupService = new TextureBackupService(_logger, _configService, _penumbraIpc, _modStateService);
-        _conversionService = new TextureConversionService(_logger, _penumbraIpc, _backupService, _configService, _modStateService);
+        _inventoryService = new TextureInventoryService(_logger, _penumbraIpc);
+        _conversionService = new TextureConversionService(_logger, _penumbraIpc, _backupService, _configService, _modStateService, _inventoryService);
         _penumbraFolderWatcher = new PenumbraFolderWatcherService(_logger, _penumbraIpc, _modStateService);
         _backupFolderWatcher = new BackupFolderWatcherService(_logger, _configService, _backupService);
         var cacheService = new ConversionCacheService(_logger, _configService, _backupService, _modStateService);
@@ -99,7 +101,7 @@ public sealed class Plugin : IDalamudPlugin
         // Create UI windows and register
         _debugUi = new DebugUI(_logger, _configService, _debugTrace, _penumbraFolderWatcher, _backupFolderWatcher, _conversionService, _modStateService);
         _settingsUi = new SettingsUI(_logger, _configService, _conversionService, _backupService, _modStateService, () => _releaseChangelogUi.OpenLatest(), _debugTrace, () => _debugUi.IsOpen = true);
-        _conversionUi = new ConversionUI(_logger, _configService, _conversionService, _backupService, () => _settingsUi.IsOpen = true, _modStateService, cacheService, _debugTrace);
+        _conversionUi = new ConversionUI(_logger, _configService, _conversionService, _backupService, () => _settingsUi.IsOpen = true, _modStateService, cacheService, _debugTrace, _inventoryService);
         _penumbraExtension = new PenumbraExtensionService(_penumbraIpc, _conversionUi, _configService, _logger);
         _startupProgressUi = new StartupProgressUI(_logger, _configService, _conversionService, _backupService);
         _firstRunUi = new FirstRunSetupUI(_logger, _configService)
@@ -306,6 +308,7 @@ public sealed class Plugin : IDalamudPlugin
         // Shutdown background work and dispose services in reverse order of creation
         try { _conversionUi.ShutdownBackgroundWork(); } catch (Exception ex) { _logger.LogInformation(ex, "Failed to shutdown conversion UI background work"); }
         try { _conversionUi.Dispose(); } catch (Exception ex) { _logger.LogInformation(ex, "Failed to dispose conversion UI"); }
+        try { _inventoryService.Dispose(); } catch (Exception ex) { _logger.LogInformation(ex, "Failed to dispose texture inventory service"); }
         try { _settingsUi.Dispose(); } catch (Exception ex) { _logger.LogInformation(ex, "Failed to dispose settings UI"); }
         try { _conversionService.Dispose(); } catch (Exception ex) { _logger.LogInformation(ex, "Failed to dispose conversion service"); }
         try { _backupFolderWatcher.Dispose(); } catch (Exception ex) { _logger.LogInformation(ex, "Failed to dispose backup folder watcher"); }

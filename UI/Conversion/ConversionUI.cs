@@ -28,7 +28,7 @@ public sealed partial class ConversionUI : Window, IDisposable
     private string _scanFilter = string.Empty;
     private float _leftPanelWidthPx = 0f;
     private bool _leftWidthInitialized = false;
-    private const float FixedActionColumnWidth = 91f;
+    private const float FixedActionColumnWidth = 100f;
     private const float FixedFlatRowHeight = 23f;
     private float _scannedFileColWidth = 0f;
     private float _scannedSizeColWidth = 85f;
@@ -290,7 +290,11 @@ public sealed partial class ConversionUI : Window, IDisposable
         var excluded = (!hasModBackup && !isOrphan && IsModExcludedByTags(mod))
             || (_configService.Current.ExcludedMods != null && _configService.Current.ExcludedMods.Contains(mod));
         var autoMode = _configService.Current.TextureProcessingMode == TextureProcessingMode.Automatic;
-        var canConvert = totalTextures > 0 && !hasAnyBackup && !excluded;
+        // Owner decision: mods with an existing backup may still be converted when the texture
+        // inventory proves uncompressed files are currently on disk again (e.g. after a mod
+        // update or restore). The conversion pipeline re-secures them via a freshness-checked
+        // re-backup, so the restore target always matches the current mod version.
+        var canConvert = totalTextures > 0 && !excluded && (!hasAnyBackup || InventoryHasUncompressedFiles(mod));
         var canBackup = totalTextures == 0 && !hasAnyBackup;
         var canRestore = hasAnyBackup;
         if (autoMode && !isOrphan)
@@ -312,6 +316,21 @@ public sealed partial class ConversionUI : Window, IDisposable
             VisibleFileCount = visibleCount,
         };
     }
+    private bool InventoryHasUncompressedFiles(string mod)
+    {
+        try
+        {
+            var snapshot = _inventoryService?.Snapshot;
+            if (snapshot == null)
+                return false;
+            return snapshot.ByMod.TryGetValue(mod, out var inv) && inv != null && inv.UncompressedFiles > 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private void ClearModCaches(string mod)
     {
         _cacheService.ClearModCaches(mod);
@@ -587,7 +606,10 @@ public sealed partial class ConversionUI : Window, IDisposable
     private DateTime _lastExternalChangeAt = DateTime.MinValue;
     private string _lastExternalChangeReason = string.Empty;
 
-public ConversionUI(ILogger logger, ShrinkUConfigService configService, TextureConversionService conversionService, TextureBackupService backupService, Action? openSettings = null, ModStateService? modStateService = null, ConversionCacheService? cacheService = null, DebugTraceService? debugTrace = null)
+    private readonly ShrinkU.Services.TextureInventoryService? _inventoryService;
+    private readonly Action? _onInventoryUpdated;
+
+    public ConversionUI(ILogger logger, ShrinkUConfigService configService, TextureConversionService conversionService, TextureBackupService backupService, Action? openSettings = null, ModStateService? modStateService = null, ConversionCacheService? cacheService = null, DebugTraceService? debugTrace = null, ShrinkU.Services.TextureInventoryService? inventoryService = null)
         : base("ShrinkU###ShrinkUConversionUI")
     {
         _logger = logger;
@@ -595,6 +617,16 @@ public ConversionUI(ILogger logger, ShrinkUConfigService configService, TextureC
         _conversionService = conversionService;
         _backupService = backupService;
         _openSettings = openSettings;
+        _inventoryService = inventoryService;
+        if (_inventoryService != null)
+        {
+            _onInventoryUpdated = () =>
+            {
+                try { _uiThreadActions.Enqueue(() => { _needsUIRefresh = true; }); } catch { }
+            };
+            try { _inventoryService.OnInventoryUpdated += _onInventoryUpdated; }
+            catch (Exception ex) { _logger.LogError(ex, "Subscribe OnInventoryUpdated failed"); }
+        }
         _modStateService = modStateService ?? new ModStateService(_logger, _configService);
         try { _modStateService.OnStateSaved += () => { _needsUIRefresh = true; }; }
         catch (Exception ex) { _logger.LogError(ex, "Subscribe OnStateSaved failed"); }
@@ -619,6 +651,22 @@ public ConversionUI(ILogger logger, ShrinkUConfigService configService, TextureC
             MinimumSize = new Vector2(820, 400),
             MaximumSize = new Vector2(1920, 1080),
         };
+
+#if IS_TEST_BUILD
+        try
+        {
+            var cfg = _configService.Current;
+            _vramPotentialViewActive = cfg.ConversionUiPotentialView;
+            if (!string.IsNullOrEmpty(cfg.ConversionUiScanFilter))
+                _scanFilter = cfg.ConversionUiScanFilter;
+            if (cfg.ConversionUiWasOpen)
+            {
+                IsOpen = true;
+                _logger.LogDebug("DevUiState restore: reopening ConversionUI (potView={pot}, filter='{filter}')", cfg.ConversionUiPotentialView, cfg.ConversionUiScanFilter);
+            }
+        }
+        catch (Exception ex) { _logger.LogDebug(ex, "DevUiState restore failed"); }
+#endif
 
         _onConversionProgress = e => { _currentTexture = e.Item1; _convertedCount = e.Item2; };
         _conversionService.OnConversionProgress += _onConversionProgress;
@@ -683,6 +731,7 @@ public ConversionUI(ILogger logger, ShrinkUConfigService configService, TextureC
 
         _onConversionCompleted = () =>
         {
+            InvalidateInventoryScan();
             // If user cancelled conversion, immediately restore the current mod with validation
             if (_restoreAfterCancel && !string.IsNullOrEmpty(_cancelTargetMod))
             {
@@ -860,6 +909,7 @@ public ConversionUI(ILogger logger, ShrinkUConfigService configService, TextureC
         _onExternalTexturesChanged = reason =>
         {
             _logger.LogDebug("External texture change: {reason}; refreshing UI and scan state", reason);
+            try { InvalidateInventoryScan(); } catch { }
             try { _lastExternalChangeReason = reason ?? string.Empty; _lastExternalChangeAt = DateTime.UtcNow; } catch { }
             try { ClearAllCaches(); } catch { }
             try { TriggerMetricsRefresh(); } catch { }
@@ -1239,6 +1289,8 @@ public ConversionUI(ILogger logger, ShrinkUConfigService configService, TextureC
             ImGui.TextWrapped("Open the setup guide and select a backup folder.");
             return;
         }
+        EnsureInventoryScanRunning();
+        PersistUiStateIfChanged(false);
         // Keep startup flag controlled by Plugin; do not auto-clear here
         if (_startupDependencyErrors.Count > 0)
         {
@@ -1346,6 +1398,39 @@ public ConversionUI(ILogger logger, ShrinkUConfigService configService, TextureC
         ImGui.EndChild();
     }
 
+    private DateTime _lastUiStatePersistCheckUtc = DateTime.MinValue;
+    private bool _lastPersistedUiOpen;
+    private bool _lastPersistedPotView;
+    private string _lastPersistedScanFilter = string.Empty;
+    private bool _uiStatePersistSeeded;
+
+    private void PersistUiStateIfChanged(bool force)
+    {
+        try
+        {
+            var now = DateTime.UtcNow;
+            if (!force && now - _lastUiStatePersistCheckUtc < TimeSpan.FromMilliseconds(1500))
+                return;
+            _lastUiStatePersistCheckUtc = now;
+            var filter = _scanFilter ?? string.Empty;
+            if (!force && _uiStatePersistSeeded
+                && IsOpen == _lastPersistedUiOpen
+                && _vramPotentialViewActive == _lastPersistedPotView
+                && string.Equals(filter, _lastPersistedScanFilter, StringComparison.Ordinal))
+                return;
+            _uiStatePersistSeeded = true;
+            _lastPersistedUiOpen = IsOpen;
+            _lastPersistedPotView = _vramPotentialViewActive;
+            _lastPersistedScanFilter = filter;
+            var cfg = _configService.Current;
+            cfg.ConversionUiWasOpen = IsOpen;
+            cfg.ConversionUiPotentialView = _vramPotentialViewActive;
+            cfg.ConversionUiScanFilter = filter;
+            _configService.Save();
+        }
+        catch (Exception ex) { _logger.LogDebug(ex, "PersistUiStateIfChanged failed"); }
+    }
+
     public void Dispose()
     {
         // Unsubscribe from all service events
@@ -1377,6 +1462,11 @@ public ConversionUI(ILogger logger, ShrinkUConfigService configService, TextureC
         catch (Exception ex) { _logger.LogError(ex, "Unsubscribe OnExcludedTagsUpdated failed"); }
         try { _modStateService.OnEntryChanged -= _onModStateEntryChanged; }
         catch (Exception ex) { _logger.LogError(ex, "Unsubscribe OnEntryChanged failed"); }
+        if (_inventoryService != null && _onInventoryUpdated != null)
+        {
+            try { _inventoryService.OnInventoryUpdated -= _onInventoryUpdated; }
+            catch (Exception ex) { _logger.LogError(ex, "Unsubscribe OnInventoryUpdated failed"); }
+        }
 
         // Cancel and dispose any outstanding debounce or restore operations
         try { _modsChangedDebounceCts?.Cancel(); }
@@ -3028,6 +3118,7 @@ private void DrawCategoryTableNode(TableCatNode node, Dictionary<string, List<st
 
     public void ShutdownBackgroundWork()
     {
+        PersistUiStateIfChanged(true);
         try { _cacheService.Dispose(); } catch { }
     }
 }

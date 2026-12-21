@@ -68,6 +68,11 @@ public sealed class ShrinkUConfig : IPluginConfiguration
     // First-run setup gating
     public bool FirstRunCompleted { get; set; } = false;
 
+    // Persisted ConversionUI view state so dev builds can restore the window as it was before a reload.
+    public bool ConversionUiWasOpen { get; set; } = false;
+    public bool ConversionUiPotentialView { get; set; } = false;
+    public string ConversionUiScanFilter { get; set; } = string.Empty;
+
     // Release changelog tracking
     public string LastSeenReleaseChangelogVersion { get; set; } = string.Empty;
     public string ReleaseChangelogUrl { get; set; } = "https://raw.githubusercontent.com/SpheneDev/repo/refs/heads/main/changelogs/shrinku.json";
